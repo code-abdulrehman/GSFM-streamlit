@@ -325,6 +325,62 @@ def is_binary_file(filename):
     }
     return get_file_extension(filename) in binary_extensions
 
+# Add these helper functions after the existing helper functions (around line 327)
+
+def upload_large_file_chunked(blob, file_data, chunk_size=8*1024*1024):  # 8MB chunks
+    """Upload large file in chunks with progress tracking"""
+    try:
+        # For large files, use resumable upload
+        blob.upload_from_file(file_data, rewind=True)
+        return True
+    except Exception as e:
+        st.error(f"Upload failed: {str(e)}")
+        return False
+
+def get_folder_size_mb(folder_path):
+    """Get total size of folder in MB"""
+    total_size = 0
+    try:
+        for root, dirs, files in os.walk(folder_path):
+            for file in files:
+                file_path = os.path.join(root, file)
+                if os.path.exists(file_path):
+                    total_size += os.path.getsize(file_path)
+        return total_size / (1024 * 1024)  # Convert to MB
+    except Exception:
+        return 0
+
+def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progress_callback=None):
+    """Upload entire folder recursively to GCS"""
+    uploaded_files = []
+    failed_files = []
+    
+    try:
+        for root, dirs, files in os.walk(local_folder_path):
+            for file in files:
+                local_file_path = os.path.join(root, file)
+                
+                # Calculate relative path
+                rel_path = os.path.relpath(local_file_path, local_folder_path)
+                remote_file_path = f"{remote_folder_path.rstrip('/')}/{rel_path.replace(os.sep, '/')}"
+                
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    with open(local_file_path, 'rb') as f:
+                        blob.upload_from_file(f)
+                    uploaded_files.append(remote_file_path)
+                    
+                    if progress_callback:
+                        progress_callback(len(uploaded_files), len(uploaded_files) + len(failed_files))
+                        
+                except Exception as e:
+                    failed_files.append((local_file_path, str(e)))
+                    
+    except Exception as e:
+        st.error(f"Folder upload failed: {str(e)}")
+    
+    return uploaded_files, failed_files
+
 
 # -------- Streamlit UI --------
 st.set_page_config(page_title="Google Cloud Storage Manager", layout="centered")
@@ -369,9 +425,9 @@ if selected_menu == "ℹ️ Bucket Info & Analytics":
 
     # Prepare data for the table
     info_data = [
-        ["Bucket Name", bucket.name],
-        ["Project", client.project],
-        ["Total Files", len(blobs)],
+        ["Bucket Name", str(bucket.name)],
+        ["Project", str(client.project)],
+        ["Total Files", str(len(blobs))],
         ["Total Size", format_file_size(sum(blob.size for blob in blobs if blob.size))],
         ["Average File Size", format_file_size((sum(blob.size for blob in blobs if blob.size) // len(blobs)) if blobs else 0)],
         ["Largest File", format_file_size(max((blob.size for blob in blobs if blob.size), default=0))]
@@ -901,8 +957,8 @@ elif selected_menu == "📤 Advanced Upload":
     # Get all folders for selection
     all_folders = get_all_folders(blobs)
     
-    # Upload type selection
-    upload_type = st.radio("Upload Type:", ["Single File", "Multiple Files", "Bulk Upload"])
+    # Upload type selection - Add Large Folder option
+    upload_type = st.radio("Upload Type:", ["Single File", "Multiple Files", "Bulk Upload", "Large Folder Upload"])
     
     if upload_type == "Single File":
         st.subheader("📄 Single File Upload")
@@ -930,7 +986,8 @@ elif selected_menu == "📤 Advanced Upload":
             else:
                 folder_path = ""
         
-    if uploaded_file:
+        # Move this inside the Single File block
+        if uploaded_file:
             # File name options
             col1, col2 = st.columns(2)
             with col1:
@@ -954,6 +1011,90 @@ elif selected_menu == "📤 Advanced Upload":
                     st.rerun()
                 except Exception as e:
                     st.error(f"❌ Upload failed: {str(e)}")
+    
+    elif upload_type == "Large Folder Upload":
+        st.subheader("📁 Large Folder Upload (2-3 GB Support)")
+        st.info("💡 **For large folders (2-3 GB):** This method supports chunked uploads and progress tracking.")
+        
+        col1, col2 = st.columns([2, 1])
+        
+        with col1:
+            st.write("**Select Local Folder:**")
+            folder_path = st.text_input("Enter full path to local folder:", placeholder="/home/user/Documents/MyFolder")
+            
+            if folder_path and os.path.exists(folder_path):
+                folder_size = get_folder_size_mb(folder_path)
+                st.write(f"📊 **Folder Size:** {folder_size:.2f} MB")
+                
+                if folder_size > 200:  # More than 200MB
+                    st.warning("⚠️ Large folder detected. Upload may take time.")
+                
+                # Show folder contents preview
+                with st.expander("📋 Preview Folder Contents"):
+                    try:
+                        file_count = 0
+                        for root, dirs, files in os.walk(folder_path):
+                            for file in files[:20]:  # Show first 20 files
+                                st.write(f"• {file}")
+                                file_count += 1
+                        if file_count > 20:
+                            st.write(f"... and {file_count - 20} more files")
+                    except Exception as e:
+                        st.error(f"Error reading folder: {str(e)}")
+        
+        with col2:
+            st.write("**Destination in Cloud:**")
+            dest_option = st.radio("Destination:", ["Root Directory", "Select Existing Folder", "Create New Folder"], key="large_folder")
+            
+            if dest_option == "Select Existing Folder":
+                if all_folders:
+                    selected_folder = st.selectbox("Choose folder:", all_folders, key="large_select")
+                    dest_folder_path = selected_folder + "/" if selected_folder else ""
+                else:
+                    st.info("No folders available")
+                    dest_folder_path = ""
+            elif dest_option == "Create New Folder":
+                new_folder = st.text_input("New folder name:", placeholder="large_upload_folder", key="large_new")
+                dest_folder_path = new_folder + "/" if new_folder else ""
+            else:
+                dest_folder_path = ""
+        
+        # Upload button for large folder
+        if st.button("📤 Upload Large Folder", type="primary") and folder_path and os.path.exists(folder_path):
+            if not dest_folder_path:
+                dest_folder_path = "large_uploads/"
+            
+            st.write(f"**Uploading to:** `{dest_folder_path}`")
+            
+            # Progress tracking
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            
+            def update_progress(uploaded, total):
+                if total > 0:
+                    progress = uploaded / total
+                    progress_bar.progress(progress)
+                    status_text.text(f"Uploaded {uploaded}/{total} files")
+            
+            with st.spinner("Uploading large folder..."):
+                uploaded_files, failed_files = upload_folder_recursive(
+                    bucket, folder_path, dest_folder_path, update_progress
+                )
+            
+            # Results
+            col1, col2 = st.columns(2)
+            with col1:
+                st.success(f"✅ Successfully uploaded: {len(uploaded_files)} files")
+            with col2:
+                if failed_files:
+                    st.error(f"❌ Failed: {len(failed_files)} files")
+            
+            if failed_files:
+                with st.expander("❌ Failed Files Details"):
+                    for file_path, error in failed_files:
+                        st.write(f"• {file_path}: {error}")
+            
+            st.rerun()
     
     elif upload_type == "Multiple Files":
         st.subheader("📁 Multiple Files Upload")

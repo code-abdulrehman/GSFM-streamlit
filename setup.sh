@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Google Cloud Storage File Manager Setup Script
+# Google Cloud Storage File Manager Setup & Run Script
 echo "🚀 Setting up Google Cloud Storage File Manager..."
 
 # Check if Python 3 is installed
@@ -44,15 +44,30 @@ if [ ! -f ".env" ]; then
     echo "PUBLIC_BUCKET=your-public-bucket-name"
     echo ""
     echo "See README.md for detailed instructions."
+    echo ""
+    echo "❌ Cannot start application without .env file"
+    echo "Please create the .env file and run this script again."
+    exit 1
 else
     echo "✅ .env file found"
+fi
+
+# Check if main-gui.py exists
+if [ ! -f "main-gui.py" ]; then
+    echo "❌ main-gui.py not found!"
+    echo "Please ensure you're in the correct directory."
+    exit 1
 fi
 
 echo ""
 echo "🎉 Setup complete!"
 echo ""
-echo "To run the application:"
-echo "1. Activate virtual environment: source venv/bin/activate"
-echo "2. Run the application: python main.py"
+echo "🚀 Starting Google Cloud Storage File Manager..."
+echo "📱 The app will open in your default browser"
+echo "🌐 If it doesn't open automatically, go to: http://localhost:8501"
 echo ""
-echo "For detailed instructions, see README.md"
+echo "⏹️  To stop the application, press Ctrl+C"
+echo ""
+
+# Start the Streamlit app
+streamlit run main-gui.py --server.port 8501 --server.address localhost --browser.gatherUsageStats false
