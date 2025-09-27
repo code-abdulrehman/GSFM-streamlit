@@ -1,12 +1,10 @@
 import os
 import json
-import base64
 import tempfile
 import random
 import zipfile
 import io
 from datetime import timedelta, datetime
-from dotenv import load_dotenv
 from google.cloud import storage
 import streamlit as st
 import pandas as pd
@@ -16,24 +14,32 @@ from collections import Counter
 import plotly.express as px
 import plotly.graph_objects as go
 
-# 1. Load .env
-load_dotenv(dotenv_path=".env")
+# Direct configuration - no environment variables needed
+GOOGLE_APPLICATION_CREDENTIALS = "google-cloud.json"
+PUBLIC_BUCKET = "islamnow"
 
-# 2. Get env vars
-service_account_b64 = os.getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON_BASE64")
-photo_bucket = os.getenv("PHOTO_BUCKET") if os.getenv("PHOTO_BUCKET") else os.getenv("PHOTO_STORAGE_BUCKET")
+# Initialize Google Cloud Storage client
+client = storage.Client.from_service_account_json(GOOGLE_APPLICATION_CREDENTIALS)
+bucket = client.bucket(PUBLIC_BUCKET)
 
-# 3. Decode base64 JSON and write to temp file
-service_account_info = json.loads(base64.b64decode(service_account_b64))
-with tempfile.NamedTemporaryFile(delete=False, suffix=".json") as tmp:
-    tmp.write(json.dumps(service_account_info).encode("utf-8"))
-    service_account_path = tmp.name
+# Get all blobs sorted by time (latest first)
+blobs = sorted(bucket.list_blobs(), key=lambda b: b.updated, reverse=True)
 
-# 4. Auth with service account file
-client = storage.Client.from_service_account_json(service_account_path)
-bucket = client.bucket(photo_bucket)
+# Helper functions
+def get_file_extension(filename):
+    return os.path.splitext(filename)[1].lower()
+# Set page config - MUST be first Streamlit command
+st.set_page_config(page_title="Google Cloud Storage Manager", layout="centered")
+
 
 # 5. Get all blobs sorted by time (latest first)
+blobs = sorted(bucket.list_blobs(), key=lambda b: b.updated, reverse=True)
+
+# Helper functions
+def get_file_extension(filename):
+    return os.path.splitext(filename)[1].lower()
+
+# 6. Get all blobs sorted by time (latest first)
 blobs = sorted(bucket.list_blobs(), key=lambda b: b.updated, reverse=True)
 
 # Helper functions
@@ -383,7 +389,6 @@ def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progr
 
 
 # -------- Streamlit UI --------
-st.set_page_config(page_title="Google Cloud Storage Manager", layout="centered")
 
 # Header with bucket info
 st.markdown("""
@@ -565,7 +570,7 @@ elif selected_menu == "📂 Folder Management":
     with col1:
         st.subheader("📁 Existing Folders")
         if folders:
-            selected_folder = st.selectbox("Select a folder:", ["Root (/)"] + folders)
+            selected_folder = st.selectbox("Select a folder:", ["Root (/)"] + folders, key="folder_selector")
             if selected_folder == "Root (/)":
                 folder_path = ""
             else:
@@ -576,6 +581,13 @@ elif selected_menu == "📂 Folder Management":
             st.write(f"Files in {selected_folder}: {len(folder_files)}")
             
             if folder_files:
+                # Add folder deletion option
+                st.warning("⚠️ **Danger Zone**")
+                if st.button("🗑️ Delete Entire Folder", key="delete_folder_btn", type="secondary"):
+                    st.session_state.delete_folder = folder_path
+                
+                st.write("---")
+                st.write("**Files in folder:**")
                 for blob in folder_files[:20]:  # Show first 20 files
                     col_a, col_b, col_c = st.columns([3, 1, 1])
                     with col_a:
@@ -594,8 +606,8 @@ elif selected_menu == "📂 Folder Management":
         
         # Create new folder
         st.write("**Create New Folder:**")
-        new_folder_name = st.text_input("Folder name:", placeholder="folder/subfolder")
-        if st.button("📁 Create Folder") and new_folder_name:
+        new_folder_name = st.text_input("Folder name:", placeholder="folder/subfolder", key="new_folder_input")
+        if st.button("📁 Create Folder", key="create_folder_btn") and new_folder_name:
             # Create a placeholder file to create the folder
             placeholder_path = f"{new_folder_name}/.folder_placeholder"
             blob = bucket.blob(placeholder_path)
@@ -603,11 +615,51 @@ elif selected_menu == "📂 Folder Management":
             st.success(f"✅ Created folder: {new_folder_name}")
             st.rerun()
         
+        # Delete entire folder confirmation
+        if hasattr(st.session_state, 'delete_folder'):
+            st.write("**⚠️ Delete Entire Folder:**")
+            st.error(f"🚨 **WARNING:** This will delete ALL files in folder: {st.session_state.delete_folder}")
+            st.write("**Files that will be deleted:**")
+            folder_files_to_delete = [blob for blob in blobs if get_folder_path(blob.name) == st.session_state.delete_folder]
+            for blob in folder_files_to_delete[:10]:  # Show first 10 files
+                st.write(f"• {blob.name}")
+            if len(folder_files_to_delete) > 10:
+                st.write(f"... and {len(folder_files_to_delete) - 10} more files")
+            
+            st.write(f"**Total files to delete: {len(folder_files_to_delete)}**")
+            
+            confirm_text = st.text_input("Type 'DELETE' to confirm:", placeholder="Type DELETE to confirm")
+            col_confirm, col_cancel = st.columns(2)
+            
+            with col_confirm:
+                if st.button("🗑️ DELETE FOLDER", key="confirm_delete_folder", type="primary"):
+                    if confirm_text == "DELETE":
+                        try:
+                            # Delete all files in the folder
+                            deleted_count = 0
+                            for blob in folder_files_to_delete:
+                                blob.delete()
+                                deleted_count += 1
+                            
+                            st.success(f"✅ Successfully deleted folder '{st.session_state.delete_folder}' with {deleted_count} files")
+                            del st.session_state.delete_folder
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"❌ Error deleting folder: {str(e)}")
+                            del st.session_state.delete_folder
+                    else:
+                        st.error("❌ Please type 'DELETE' exactly to confirm")
+            
+            with col_cancel:
+                if st.button("❌ Cancel", key="cancel_delete_folder"):
+                    del st.session_state.delete_folder
+                    st.rerun()
+        
         # Rename file/folder
         if hasattr(st.session_state, 'rename_file'):
             st.write("**Rename File:**")
-            new_name = st.text_input("New name:", value=st.session_state.rename_file)
-            if st.button("✅ Confirm Rename"):
+            new_name = st.text_input("New name:", value=st.session_state.rename_file, key="rename_input")
+            if st.button("✅ Confirm Rename", key="confirm_rename_btn"):
                 try:
                     old_blob = bucket.blob(st.session_state.rename_file)
                     new_blob = bucket.blob(new_name)
@@ -623,17 +675,16 @@ elif selected_menu == "📂 Folder Management":
                     st.error(f"❌ Rename failed: {str(e)}")
                     del st.session_state.rename_file
         
-        # Delete file
+        # Delete single file
         if hasattr(st.session_state, 'delete_file'):
             st.write("**Delete File:**")
             st.warning(f"Are you sure you want to delete: {st.session_state.delete_file}?")
-            if st.button("🗑️ Confirm Delete"):
+            if st.button("🗑️ Confirm Delete", key="confirm_delete_file"):
                 blob = bucket.blob(st.session_state.delete_file)
                 blob.delete()
                 st.success(f"✅ Deleted: {st.session_state.delete_file}")
                 del st.session_state.delete_file
                 st.rerun()
-
 elif selected_menu == "📊 Dashboard":
     st.header("📊 Dashboard & Table View")
     
@@ -1252,3 +1303,349 @@ elif selected_menu == "📋 File Details":
             st.write(f"**Updated:** {blob.updated or 'Unknown'}")
         else:
             st.error("File not found.")
+def get_file_extension(filename):
+    return os.path.splitext(filename)[1].lower()
+
+def get_detailed_file_type(filename):
+    """Get detailed file type with category and MIME type"""
+    ext = get_file_extension(filename)
+    
+    # Enhanced file type detection with more extensions
+    image_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.svg', '.ico', '.raw', '.heic', '.heif', '.psd', '.ai', '.eps'}
+    video_extensions = {'.mp4', '.avi', '.mov', '.wmv', '.flv', '.webm', '.mkv', '.m4v', '.3gp', '.ogv', '.mpg', '.mpeg', '.m2v', '.asf', '.rm', '.rmvb'}
+    audio_extensions = {'.mp3', '.wav', '.flac', '.aac', '.ogg', '.wma', '.m4a', '.opus', '.amr', '.au', '.ra', '.mid', '.midi'}
+    document_extensions = {'.pdf', '.doc', '.docx', '.txt', '.rtf', '.odt', '.xls', '.xlsx', '.ppt', '.pptx', '.csv', '.xml', '.json', '.yaml', '.yml', '.md', '.rst'}
+    archive_extensions = {'.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.lz', '.lzma', '.cab', '.iso', '.dmg'}
+    code_extensions = {'.py', '.js', '.html', '.css', '.java', '.cpp', '.c', '.php', '.rb', '.go', '.rs', '.swift', '.kt', '.scala', '.ts', '.tsx', '.jsx', '.vue', '.svelte'}
+    database_extensions = {'.db', '.sqlite', '.sqlite3', '.mdb', '.accdb', '.sql'}
+    executable_extensions = {'.exe', '.msi', '.deb', '.rpm', '.dmg', '.pkg', '.app', '.bin', '.run'}
+    
+    # Try to get MIME type
+    mime_type, _ = mimetypes.guess_type(filename)
+    
+    if ext in image_extensions:
+        return f"🖼️ Image ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext in video_extensions:
+        return f"🎥 Video ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext in audio_extensions:
+        return f"🎵 Audio ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext in document_extensions:
+        return f"📄 Document ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext in archive_extensions:
+        return f"📦 Archive ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext in code_extensions:
+        return f"💻 Code ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext in database_extensions:
+        return f"🗄️ Database ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext in executable_extensions:
+        return f"⚙️ Executable ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    elif ext:
+        return f"📁 Other ({ext[1:].upper()})" + (f" - {mime_type}" if mime_type else "")
+    else:
+        return "❓ Unknown Type"
+
+def is_image_file(filename):
+    image_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.svg', '.ico', '.raw'}
+    return get_file_extension(filename) in image_extensions
+
+def is_video_file(filename):
+    video_extensions = {'.mp4', '.avi', '.mov', '.wmv', '.flv', '.webm', '.mkv', '.m4v', '.3gp', '.ogv'}
+    return get_file_extension(filename) in video_extensions
+
+def get_folder_path(filename):
+    return '/'.join(filename.split('/')[:-1]) if '/' in filename else ''
+
+def format_datetime(dt):
+    """Format datetime with detailed information"""
+    if not dt:
+        return "Not Available"
+    
+    # Get current time for comparison
+    now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+    diff = now - dt
+    
+    # Format based on how recent it is
+    if diff.days == 0:
+        if diff.seconds < 60:
+            return f"Just now ({dt.strftime('%H:%M:%S')})"
+        elif diff.seconds < 3600:
+            minutes = diff.seconds // 60
+            return f"{minutes} minute{'s' if minutes != 1 else ''} ago ({dt.strftime('%H:%M:%S')})"
+        else:
+            hours = diff.seconds // 3600
+            return f"{hours} hour{'s' if hours != 1 else ''} ago ({dt.strftime('%H:%M:%S')})"
+    elif diff.days == 1:
+        return f"Yesterday ({dt.strftime('%H:%M:%S')})"
+    elif diff.days < 7:
+        return f"{diff.days} days ago ({dt.strftime('%a %H:%M:%S')})"
+    elif diff.days < 30:
+        weeks = diff.days // 7
+        return f"{weeks} week{'s' if weeks != 1 else ''} ago ({dt.strftime('%b %d, %H:%M')})"
+    elif diff.days < 365:
+        months = diff.days // 30
+        return f"{months} month{'s' if months != 1 else ''} ago ({dt.strftime('%b %d, %Y')})"
+    else:
+        years = diff.days // 365
+        return f"{years} year{'s' if years != 1 else ''} ago ({dt.strftime('%b %d, %Y')})"
+
+def get_file_age_category(dt):
+    """Get age category for files"""
+    if not dt:
+        return "Unknown"
+    
+    now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+    diff = now - dt
+    
+    if diff.days == 0:
+        return "Today"
+    elif diff.days < 7:
+        return "This Week"
+    elif diff.days < 30:
+        return "This Month"
+    elif diff.days < 90:
+        return "Last 3 Months"
+    elif diff.days < 365:
+        return "This Year"
+    else:
+        return "Older"
+
+def format_file_size(size_bytes):
+    """Format file size in human readable format"""
+    if size_bytes is None:
+        return "Unknown"
+    if size_bytes == 0:
+        return "0 B"
+    
+    size_names = ["B", "KB", "MB", "GB", "TB"]
+    i = 0
+    while size_bytes >= 1024 and i < len(size_names) - 1:
+        size_bytes /= 1024.0
+        i += 1
+    
+    return f"{size_bytes:.2f} {size_names[i]}"
+
+def format_datetime(dt):
+    """Format datetime with detailed information"""
+    if dt is None:
+        return "Unknown"
+    
+    if isinstance(dt, str):
+        return dt
+    
+    # Calculate time ago
+    now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+    time_diff = now - dt
+    
+    if time_diff.days > 0:
+        time_ago = f"{time_diff.days} day{'s' if time_diff.days != 1 else ''} ago"
+    elif time_diff.seconds > 3600:
+        hours = time_diff.seconds // 3600
+        time_ago = f"{hours} hour{'s' if hours != 1 else ''} ago"
+    elif time_diff.seconds > 60:
+        minutes = time_diff.seconds // 60
+        time_ago = f"{minutes} minute{'s' if minutes != 1 else ''} ago"
+    else:
+        time_ago = "Just now"
+    
+    return f"{dt.strftime('%Y-%m-%d %H:%M:%S')} ({time_ago})"
+
+def get_content_type_detailed(filename):
+    """Get detailed content type"""
+    content_type, _ = mimetypes.guess_type(filename)
+    if content_type:
+        return content_type
+    else:
+        return get_detailed_file_type(filename)
+
+def create_file_dataframe(blobs):
+    data = []
+    for blob in blobs:
+        data.append({
+            'Name': blob.name,
+            'Size (bytes)': blob.size,
+            'Size (Formatted)': format_file_size(blob.size),
+            'Size (MB)': round(blob.size / (1024*1024), 2) if blob.size else 0,
+            'Content Type': blob.content_type or get_content_type_detailed(blob.name),
+            'File Type': get_detailed_file_type(blob.name),
+            'Created': format_datetime(blob.time_created),
+            'Updated': format_datetime(blob.updated),
+            'Folder': get_folder_path(blob.name) or 'Root',
+            'Extension': get_file_extension(blob.name) or 'No Extension',
+            'Is Image': is_image_file(blob.name),
+            'Is Video': is_video_file(blob.name),
+            'MD5 Hash': blob.md5_hash or 'Unknown',
+            'CRC32C': blob.crc32c or 'Unknown'
+        })
+    return pd.DataFrame(data)
+
+def generate_signed_urls(blobs, expiration_hours=1):
+    urls = []
+    for blob in blobs:
+        try:
+            url = blob.generate_signed_url(expiration=timedelta(hours=expiration_hours), method="GET")
+            urls.append({
+                'filename': blob.name,
+                'signed_url': url,
+                'expires_in_hours': expiration_hours
+            })
+        except Exception as e:
+            urls.append({
+                'filename': blob.name,
+                'signed_url': f"Error: {str(e)}",
+                'expires_in_hours': 0
+            })
+    return urls
+
+def create_zip_file(selected_blobs, bucket):
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+        for blob_name in selected_blobs:
+            blob = bucket.blob(blob_name)
+            if blob.exists():
+                file_data = blob.download_as_bytes()
+                zip_file.writestr(blob_name, file_data)
+    zip_buffer.seek(0)
+    return zip_buffer
+
+def create_folder(bucket, folder_path):
+    """Create a folder by uploading an empty file with folder path"""
+    if not folder_path.endswith('/'):
+        folder_path += '/'
+    
+    # Create a placeholder file to represent the folder
+    placeholder_path = folder_path + '.folder_placeholder'
+    blob = bucket.blob(placeholder_path)
+    blob.upload_from_string('', content_type='text/plain')
+    return True
+
+def rename_file_or_folder(bucket, old_path, new_path):
+    """Rename a file or folder"""
+    try:
+        # If it's a folder, we need to rename all files in that folder
+        if old_path.endswith('/'):
+            # Get all blobs with the old folder prefix
+            blobs_to_rename = list(bucket.list_blobs(prefix=old_path))
+            
+            for blob in blobs_to_rename:
+                # Calculate new path
+                relative_path = blob.name[len(old_path):]
+                new_blob_path = new_path + relative_path
+                
+                # Copy to new location (handles binary files properly)
+                bucket.copy_blob(blob, bucket, new_blob_path)
+                
+                # Delete old blob
+                blob.delete()
+            
+            return True
+        else:
+            # Single file rename
+            blob = bucket.blob(old_path)
+            if blob.exists():
+                # Use copy_blob to handle binary files properly
+                bucket.copy_blob(blob, bucket, new_path)
+                blob.delete()
+                return True
+            return False
+    except Exception as e:
+        st.error(f"Error renaming: {str(e)}")
+        return False
+
+def delete_file_or_folder(bucket, path):
+    """Delete a file or folder"""
+    try:
+        if path.endswith('/'):
+            # Delete all files in folder
+            blobs_to_delete = list(bucket.list_blobs(prefix=path))
+            for blob in blobs_to_delete:
+                blob.delete()
+        else:
+            # Delete single file
+            blob = bucket.blob(path)
+            if blob.exists():
+                blob.delete()
+        return True
+    except Exception as e:
+        st.error(f"Error deleting: {str(e)}")
+        return False
+
+def get_all_folders(blobs):
+    """Get all unique folders from blob list"""
+    folders = set()
+    for blob in blobs:
+        folder_path = get_folder_path(blob.name)
+        if folder_path:
+            folders.add(folder_path)
+    return sorted(list(folders))
+
+def is_binary_file(filename):
+    """Check if a file is likely to be binary based on extension"""
+    binary_extensions = {
+        '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.svg', '.ico', '.raw',
+        '.mp4', '.avi', '.mov', '.wmv', '.flv', '.webm', '.mkv', '.m4v', '.3gp', '.ogv',
+        '.mp3', '.wav', '.flac', '.aac', '.ogg', '.wma', '.m4a', '.opus', '.amr',
+        '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.lz', '.lzma', '.cab', '.iso', '.dmg',
+        '.exe', '.msi', '.deb', '.rpm', '.pkg', '.app', '.bin', '.run',
+        '.db', '.sqlite', '.sqlite3', '.mdb', '.accdb',
+        '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx'
+    }
+    return get_file_extension(filename) in binary_extensions
+
+# Add these helper functions after the existing helper functions (around line 327)
+
+def upload_large_file_chunked(blob, file_data, chunk_size=8*1024*1024):  # 8MB chunks
+    """Upload large file in chunks with progress tracking"""
+    try:
+        # For large files, use resumable upload
+        blob.upload_from_file(file_data, rewind=True)
+        return True
+    except Exception as e:
+        st.error(f"Upload failed: {str(e)}")
+        return False
+
+def get_folder_size_mb(folder_path):
+    """Get total size of folder in MB"""
+    total_size = 0
+    try:
+        for root, dirs, files in os.walk(folder_path):
+            for file in files:
+                file_path = os.path.join(root, file)
+                if os.path.exists(file_path):
+                    total_size += os.path.getsize(file_path)
+        return total_size / (1024 * 1024)  # Convert to MB
+    except Exception:
+        return 0
+
+def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progress_callback=None):
+    """Upload entire folder recursively to GCS"""
+    uploaded_files = []
+    failed_files = []
+    
+    try:
+        for root, dirs, files in os.walk(local_folder_path):
+            for file in files:
+                local_file_path = os.path.join(root, file)
+                
+                # Calculate relative path
+                rel_path = os.path.relpath(local_file_path, local_folder_path)
+                remote_file_path = f"{remote_folder_path.rstrip('/')}/{rel_path.replace(os.sep, '/')}"
+                
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    with open(local_file_path, 'rb') as f:
+                        blob.upload_from_file(f)
+                    uploaded_files.append(remote_file_path)
+                    
+                    if progress_callback:
+                        progress_callback(len(uploaded_files), len(uploaded_files) + len(failed_files))
+                        
+                except Exception as e:
+                    failed_files.append((local_file_path, str(e)))
+                    
+    except Exception as e:
+        st.error(f"Folder upload failed: {str(e)}")
+    
+    return uploaded_files, failed_files
+
+
+# -------- Streamlit UI --------

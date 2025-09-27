@@ -161,3 +161,4 @@ node_modules/
 !main.py
 !main-gui.py
 !gcs_download.py
+google-cloud.json

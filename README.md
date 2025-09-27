@@ -1,3 +1,19 @@
+source venv/bin/activate && streamlit run app_improved.py --server.port 8501
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 # 🗂️ Google Cloud Storage File Manager
 
 A powerful **web-based GUI application** for managing files in Google Cloud Storage buckets with advanced analytics, bulk operations, and professional file management capabilities.

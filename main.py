@@ -1,49 +1,93 @@
 import os
 import json
-import base64
-import tempfile
 import random
 from datetime import timedelta
-from dotenv import load_dotenv
 from google.cloud import storage
+from google.api_core import exceptions
 
-# 1. Load .env
-load_dotenv(dotenv_path=".env")
+# 1. Load Google Cloud credentials from JSON file
+def load_google_cloud_config():
+    """Load Google Cloud configuration from google-cloud.json"""
+    try:
+        with open('google-cloud.json', 'r') as f:
+            config = json.load(f)
+        return config
+    except FileNotFoundError:
+        print("❌ google-cloud.json file not found!")
+        return None
+    except json.JSONDecodeError:
+        print("❌ Invalid JSON in google-cloud.json file!")
+        return None
 
-# 2. Get env vars
-service_account_b64 = os.getenv("GOOGLE_APPLICATION_CREDENTIALS_JSON_BASE64")
-photo_bucket = os.getenv("PHOTO_STORAGE_BUCKET")
-public_bucket = os.getenv("PUBLIC_BUCKET")
+# 2. Load configuration
+config = load_google_cloud_config()
+if not config:
+    exit(1)
 
-print("Photo bucket:", photo_bucket)
-print("Public bucket:", public_bucket)
+# 3. Extract project and bucket information from JSON
+project_id = config.get('project_id')
+bucket_name = config.get('bucket_name')
 
-# 3. Decode base64 JSON and write to temp file
-service_account_info = json.loads(base64.b64decode(service_account_b64))
-with tempfile.NamedTemporaryFile(delete=False, suffix=".json") as tmp:
-    tmp.write(json.dumps(service_account_info).encode("utf-8"))
-    service_account_path = tmp.name
+# 4. Validate configuration
+if not project_id or project_id == "your-project-id":
+    print("❌ Please update project_id in google-cloud.json with your actual project ID!")
+    exit(1)
 
-# 4. Auth with service account file
-client = storage.Client.from_service_account_json(service_account_path)
-bucket = client.bucket(photo_bucket)
+if not bucket_name or bucket_name == "your-bucket-name":
+    print("❌ Please update bucket_name in google-cloud.json with your actual bucket name!")
+    exit(1)
 
-# 5. Get all blobs sorted by time (latest first)
-blobs = sorted(bucket.list_blobs(), key=lambda b: b.updated, reverse=True)
+print(f"📋 Project: {project_id}")
+print(f"🪣 Bucket: {bucket_name}")
 
+# 5. Auth with service account using JSON data directly
+client = storage.Client.from_service_account_info(config)
+bucket = client.bucket(bucket_name)
+
+# 6. Check if bucket exists and get blobs
+print("🔍 Checking bucket access...")
+try:
+    # Test bucket access
+    bucket.reload()
+    print(f"✅ Bucket '{bucket_name}' exists and is accessible")
+    
+    # Get all blobs sorted by time (latest first)
+    blobs = sorted(bucket.list_blobs(), key=lambda b: b.updated, reverse=True)
+    print(f"📦 Found {len(blobs)} files in bucket")
+    
+except exceptions.NotFound:
+    print(f"❌ Bucket '{bucket_name}' does not exist!")
+    print("💡 You need to create the bucket first.")
+    print("   Options:")
+    print("   1. Create bucket in Google Cloud Console")
+    print("   2. Run: python3 create_bucket.py")
+    print("   3. Use an existing bucket name")
+    exit(1)
+except exceptions.Forbidden:
+    print(f"❌ No access to bucket '{bucket_name}' (permission denied)")
+    print("💡 Your service account needs 'Storage Object Viewer' or 'Storage Admin' role")
+    exit(1)
+except Exception as e:
+    print(f"❌ Error accessing bucket: {e}")
+    exit(1)
 
 def list_all_files():
-    print(f"\n📂 All files in bucket {photo_bucket}:")
-    for blob in blobs:
-        print(" -", blob.name)
-
+    print(f"\n📂 All files in bucket {bucket_name}:")
+    if blobs:
+        for blob in blobs:
+            print(" -", blob.name)
+    else:
+        print("   No files found in bucket")
 
 def count_files():
-    print(f"\n📦 Total files in bucket {photo_bucket}: {len(blobs)}")
-
+    print(f"\n📦 Total files in bucket {bucket_name}: {len(blobs)}")
 
 def get_n_files():
     """Ask user for N and order (first/last/random)"""
+    if not blobs:
+        print("❌ No files in bucket to select from")
+        return
+        
     try:
         n = int(input("👉 Enter how many files you want: ").strip())
     except ValueError:
@@ -66,7 +110,6 @@ def get_n_files():
     for blob in selected:
         print(" -", blob.name)
 
-
 def show_bucket_info():
     """Show basic info about bucket and contents"""
     print("\nℹ️ Bucket Info:")
@@ -77,9 +120,12 @@ def show_bucket_info():
         print(f" - Latest file: {blobs[0].name}")
         print(f" - Oldest file: {blobs[-1].name}")
 
-
 def get_signed_urls():
     """Get signed URLs for N files"""
+    if not blobs:
+        print("❌ No files in bucket to generate URLs for")
+        return
+        
     try:
         n = int(input("👉 Enter how many files you want signed URLs for: ").strip())
     except ValueError:
@@ -98,7 +144,7 @@ def get_signed_urls():
         print("⚠️ Invalid choice.")
         return
 
-    print(f"\n🔑 Signed URLs for {len(selected)} file(s) in bucket {photo_bucket}:")
+    print(f"\n🔑 Signed URLs for {len(selected)} file(s) in bucket {bucket_name}:")
     for blob in selected:
         signed_url = blob.generate_signed_url(
             expiration=timedelta(hours=1),  # valid for 1 hour
@@ -106,10 +152,13 @@ def get_signed_urls():
         )
         print(f" - {blob.name} → {signed_url}")
 
-
 def last_three_signed_urls():
     """Signed URLs for last 3 files"""
-    print(f"\n🔑 Signed URLs for last 3 files in bucket {photo_bucket}:")
+    if not blobs:
+        print("❌ No files in bucket to generate URLs for")
+        return
+        
+    print(f"\n🔑 Signed URLs for last 3 files in bucket {bucket_name}:")
     for blob in blobs[:3]:
         signed_url = blob.generate_signed_url(
             expiration=timedelta(hours=1),  # valid for 1 hour
@@ -117,10 +166,9 @@ def last_three_signed_urls():
         )
         print(f" - {blob.name} → {signed_url}")
 
-
 def download_file():
     """Download a specific file from the bucket"""
-    print(f"\n📥 Download file from bucket {photo_bucket}:")
+    print(f"\n📥 Download file from bucket {bucket_name}:")
     filename = input("👉 Enter the filename to download: ").strip()
     
     # Find the blob
@@ -144,10 +192,9 @@ def download_file():
     except Exception as e:
         print(f"❌ Error downloading file: {e}")
 
-
 def upload_file():
     """Upload a file to the bucket"""
-    print(f"\n📤 Upload file to bucket {photo_bucket}:")
+    print(f"\n📤 Upload file to bucket {bucket_name}:")
     file_path = input("👉 Enter the local file path to upload: ").strip()
     
     if not os.path.exists(file_path):
@@ -163,13 +210,16 @@ def upload_file():
         blob = bucket.blob(bucket_filename)
         blob.upload_from_filename(file_path)
         print(f"✅ File uploaded successfully as: {bucket_filename}")
+        print("🔄 Refreshing file list...")
+        # Refresh the blobs list
+        global blobs
+        blobs = sorted(bucket.list_blobs(), key=lambda b: b.updated, reverse=True)
     except Exception as e:
         print(f"❌ Error uploading file: {e}")
 
-
 def search_files():
     """Search for files by name pattern"""
-    print(f"\n🔍 Search files in bucket {photo_bucket}:")
+    print(f"\n🔍 Search files in bucket {bucket_name}:")
     pattern = input("👉 Enter search pattern (filename contains): ").strip().lower()
     
     if not pattern:
@@ -185,10 +235,9 @@ def search_files():
     else:
         print(f"❌ No files found matching pattern: {pattern}")
 
-
 def file_details():
     """Show detailed information about a specific file"""
-    print(f"\n📋 File details from bucket {photo_bucket}:")
+    print(f"\n📋 File details from bucket {bucket_name}:")
     filename = input("👉 Enter the filename: ").strip()
     
     # Find the blob
@@ -208,7 +257,6 @@ def file_details():
         print(f" - CRC32C: {blob.crc32c}")
     except Exception as e:
         print(f"❌ Error getting file details: {e}")
-
 
 def menu():
     while True:
@@ -255,7 +303,6 @@ def menu():
             break
         else:
             print("⚠️ Invalid choice, try again.")
-
 
 if __name__ == "__main__":
     menu()
