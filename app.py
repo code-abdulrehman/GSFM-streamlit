@@ -164,6 +164,31 @@ def format_file_size(size_bytes):
     
     return f"{size_bytes:.2f} {size_names[i]}"
 
+
+def show_large_file_upload_guidance():
+    """
+    Show guidance for large file uploads
+    """
+    st.info("""
+    🚀 **Large File Upload Tips:**
+    
+    **For files > 50MB:**
+    - Uploads may take 5-30 minutes depending on file size and internet speed
+    - The system will automatically retry failed uploads
+    - Progress will be shown during upload
+    
+    **For media files (MP3, MP4, etc.):**
+    - Specialized upload method with extended timeouts
+    - Up to 7 retry attempts with exponential backoff
+    - 1-hour timeout for very large media files
+    
+    **If upload fails:**
+    - Check your internet connection
+    - Try uploading during off-peak hours
+    - Consider splitting very large files
+    - Contact support if issues persist
+    """)
+
 def format_datetime(dt):
     """Format datetime with detailed information"""
     if dt is None:
@@ -337,7 +362,7 @@ def upload_large_file_chunked(blob, file_data, chunk_size=8*1024*1024):  # 8MB c
     """Upload large file in chunks with progress tracking"""
     try:
         # For large files, use resumable upload
-        blob.upload_from_file(file_data, rewind=True)
+        blob.upload_from_file(file_data, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
         return True
     except Exception as e:
         st.error(f"Upload failed: {str(e)}")
@@ -356,7 +381,7 @@ def get_folder_size_mb(folder_path):
     except Exception:
         return 0
 
-def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progress_callback=None):
+def upload_folder_with_media_detection(bucket, local_folder_path, remote_folder_path, progress_callback=None):
     """Upload entire folder recursively to GCS"""
     uploaded_files = []
     failed_files = []
@@ -373,7 +398,7 @@ def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progr
                 try:
                     blob = bucket.blob(remote_file_path)
                     with open(local_file_path, 'rb') as f:
-                        blob.upload_from_file(f)
+                        blob.upload_from_file(f, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                     uploaded_files.append(remote_file_path)
                     
                     if progress_callback:
@@ -685,11 +710,179 @@ elif selected_menu == "📂 Folder Management":
                 st.success(f"✅ Deleted: {st.session_state.delete_file}")
                 del st.session_state.delete_file
                 st.rerun()
-elif selected_menu == "📊 Dashboard":
-    st.header("📊 Dashboard & Table View")
+
+# Improved upload functions for handling large files and timeouts
+import time
+import socket
+from google.cloud import storage
+from google.cloud.exceptions import GoogleCloudError
+from google.resumable_media import InvalidResponse
+
+def upload_large_file_with_retry(blob, file_path, max_retries=3, chunk_size=8*1024*1024, timeout=300):
+    """
+    Upload large file with retry mechanism and proper timeout handling
+    """
+    for attempt in range(max_retries):
+        try:
+            # Set socket timeout for the entire operation
+            socket.setdefaulttimeout(timeout)
+            
+            # For large files, use resumable upload with proper configuration
+            blob.chunk_size = chunk_size
+            
+            with open(file_path, 'rb') as file_data:
+                # Use resumable upload for large files
+                blob.upload_from_file(
+                    file_data, 
+                    rewind=True,
+                    timeout=timeout,
+                    retry=storage.retry.DEFAULT_RETRY
+                )
+            
+            return True
+            
+        except (TimeoutError, socket.timeout, ConnectionError) as e:
+            st.warning(f"⏰ Upload attempt {attempt + 1} timed out: {str(e)}")
+            if attempt < max_retries - 1:
+                wait_time = (attempt + 1) * 30  # Exponential backoff
+                st.info(f"🔄 Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+            else:
+                st.error(f"❌ Upload failed after {max_retries} attempts: {str(e)}")
+                return False
+                
+        except GoogleCloudError as e:
+            st.warning(f"☁️ Google Cloud error (attempt {attempt + 1}): {str(e)}")
+            if attempt < max_retries - 1:
+                wait_time = (attempt + 1) * 15
+                st.info(f"🔄 Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+            else:
+                st.error(f"❌ Upload failed after {max_retries} attempts: {str(e)}")
+                return False
+                
+        except Exception as e:
+            st.error(f"❌ Upload failed: {str(e)}")
+            return False
+    
+    return False
+
+def upload_large_file_chunked_improved(blob, file_path, chunk_size=8*1024*1024, max_retries=3):
+    """
+    Improved chunked upload with better error handling and progress tracking
+    """
+    try:
+        file_size = os.path.getsize(file_path)
+        st.info(f"📁 Uploading {file_path} ({format_file_size(file_size)})")
+        
+        # Create progress bar
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+        
+        def progress_callback(bytes_uploaded, total_bytes):
+            progress = bytes_uploaded / total_bytes if total_bytes > 0 else 0
+            progress_bar.progress(progress)
+            status_text.text(f"Uploaded {format_file_size(bytes_uploaded)} / {format_file_size(total_bytes)}")
+        
+        # Use resumable upload with retry
+        blob.chunk_size = chunk_size
+        
+        with open(file_path, 'rb') as file_data:
+            blob.upload_from_file(
+                file_data,
+                rewind=True,
+                timeout=600,  # 10 minutes timeout
+                retry=storage.retry.DEFAULT_RETRY.with_deadline(600)  # 10 minutes total deadline
+            )
+        
+        progress_bar.progress(1.0)
+        status_text.text("✅ Upload completed!")
+        return True
+        
+    except Exception as e:
+        st.error(f"❌ Chunked upload failed: {str(e)}")
+        return False
+
+def upload_folder_with_media_detection(bucket, local_folder_path, remote_folder_path, progress_callback=None):
+    """
+    Improved folder upload with better error handling and retry mechanism
+    """
+    uploaded_files = []
+    failed_files = []
+    retry_files = []
+    
+    try:
+        # First pass: try to upload all files
+        for root, dirs, files in os.walk(local_folder_path):
+            for file in files:
+                local_file_path = os.path.join(root, file)
+                file_size = os.path.getsize(local_file_path)
+                
+                # Calculate relative path
+                rel_path = os.path.relpath(local_file_path, local_folder_path)
+                remote_file_path = f"{remote_folder_path.rstrip('/')}/{rel_path.replace(os.sep, '/')}"
+                
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    
+                    # For large files (> 10MB), use improved chunked upload
+                    if file_size > 10 * 1024 * 1024:  # 10MB
+                        if upload_large_file_chunked_improved(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                        else:
+                            retry_files.append((local_file_path, remote_file_path, file_size))
+                    else:
+                        # For smaller files, use regular upload with timeout
+                        with open(local_file_path, 'rb') as f:
+                            blob.upload_from_file(f, timeout=300)  # 5 minutes timeout
+                        uploaded_files.append(remote_file_path)
+                    
+                    if progress_callback:
+                        progress_callback(len(uploaded_files), len(uploaded_files) + len(failed_files) + len(retry_files))
+                        
+                except (TimeoutError, socket.timeout, ConnectionError) as e:
+                    st.warning(f"⏰ Timeout uploading {file}: {str(e)}")
+                    retry_files.append((local_file_path, remote_file_path, file_size))
+                    
+                except Exception as e:
+                    st.error(f"❌ Failed to upload {file}: {str(e)}")
+                    failed_files.append((local_file_path, str(e)))
+        
+        # Second pass: retry failed files with different strategy
+        if retry_files:
+            st.info(f"🔄 Retrying {len(retry_files)} files with improved method...")
+            
+            for local_file_path, remote_file_path, file_size in retry_files:
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    
+                    # Use resumable upload with longer timeout
+                    blob.chunk_size = 8 * 1024 * 1024  # 8MB chunks
+                    
+                    with open(local_file_path, 'rb') as f:
+                        blob.upload_from_file(
+                            f,
+                            timeout=600,  # 10 minutes timeout
+                            retry=storage.retry.DEFAULT_RETRY.with_deadline(600)
+                        )
+                    
+                    uploaded_files.append(remote_file_path)
+                    st.success(f"✅ Successfully uploaded {os.path.basename(local_file_path)}")
+                    
+                except Exception as e:
+                    st.error(f"❌ Retry failed for {os.path.basename(local_file_path)}: {str(e)}")
+                    failed_files.append((local_file_path, str(e)))
+                    
+    except Exception as e:
+        st.error(f"❌ Folder upload failed: {str(e)}")
+    
+    return uploaded_files, failed_files
+
+if selected_menu == "📊 Dashboard":
+    st.header("📊 Dashboard & Comprehensive File Table")
     
     # Dashboard metrics
-    col1, col2, col3, col4 = st.columns(4)
+    col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
         st.metric("Total Files", len(blobs))
     with col2:
@@ -701,10 +894,13 @@ elif selected_menu == "📊 Dashboard":
     with col4:
         video_count = sum(1 for blob in blobs if is_video_file(blob.name))
         st.metric("Videos", video_count)
+    with col5:
+        doc_count = sum(1 for blob in blobs if get_file_extension(blob.name) in {'.pdf', '.doc', '.docx', '.txt', '.rtf', '.odt'})
+        st.metric("Documents", doc_count)
     
-    # Filters
-    st.subheader("🔍 Filters")
-    col1, col2, col3 = st.columns(3)
+    # Advanced filters
+    st.subheader("🔍 Advanced Filters")
+    col1, col2, col3, col4 = st.columns(4)
     
     with col1:
         folder_filter = st.selectbox("Filter by Folder", ["All"] + list(set(get_folder_path(blob.name) for blob in blobs if get_folder_path(blob.name))))
@@ -713,7 +909,10 @@ elif selected_menu == "📊 Dashboard":
         extension_filter = st.selectbox("Filter by Extension", ["All"] + list(set(get_file_extension(blob.name) for blob in blobs if get_file_extension(blob.name))))
     
     with col3:
-        file_type_filter = st.selectbox("Filter by Type", ["All", "Images Only", "Videos Only", "Other Files"])
+        file_type_filter = st.selectbox("Filter by Type", ["All", "Images Only", "Videos Only", "Documents Only", "Archives Only", "Code Files Only", "Other Files"])
+    
+    with col4:
+        size_filter = st.selectbox("Filter by Size", ["All", "Small (< 1MB)", "Medium (1-10MB)", "Large (10-100MB)", "Very Large (> 100MB)"])
     
     # Apply filters
     filtered_blobs = blobs
@@ -725,167 +924,285 @@ elif selected_menu == "📊 Dashboard":
         filtered_blobs = [b for b in filtered_blobs if is_image_file(b.name)]
     elif file_type_filter == "Videos Only":
         filtered_blobs = [b for b in filtered_blobs if is_video_file(b.name)]
+    elif file_type_filter == "Documents Only":
+        doc_extensions = {'.pdf', '.doc', '.docx', '.txt', '.rtf', '.odt', '.xls', '.xlsx', '.ppt', '.pptx'}
+        filtered_blobs = [b for b in filtered_blobs if get_file_extension(b.name) in doc_extensions]
+    elif file_type_filter == "Archives Only":
+        archive_extensions = {'.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz'}
+        filtered_blobs = [b for b in filtered_blobs if get_file_extension(b.name) in archive_extensions]
+    elif file_type_filter == "Code Files Only":
+        code_extensions = {'.py', '.js', '.html', '.css', '.java', '.cpp', '.c', '.php', '.rb', '.go', '.rs', '.swift', '.kt', '.scala', '.ts', '.tsx', '.jsx', '.vue', '.svelte'}
+        filtered_blobs = [b for b in filtered_blobs if get_file_extension(b.name) in code_extensions]
     elif file_type_filter == "Other Files":
         filtered_blobs = [b for b in filtered_blobs if not is_image_file(b.name) and not is_video_file(b.name)]
     
-    st.write(f"Showing {len(filtered_blobs)} files")
+    # Apply size filter
+    if size_filter == "Small (< 1MB)":
+        filtered_blobs = [b for b in filtered_blobs if b.size and b.size < 1024*1024]
+    elif size_filter == "Medium (1-10MB)":
+        filtered_blobs = [b for b in filtered_blobs if b.size and 1024*1024 <= b.size < 10*1024*1024]
+    elif size_filter == "Large (10-100MB)":
+        filtered_blobs = [b for b in filtered_blobs if b.size and 10*1024*1024 <= b.size < 100*1024*1024]
+    elif size_filter == "Very Large (> 100MB)":
+        filtered_blobs = [b for b in filtered_blobs if b.size and b.size >= 100*1024*1024]
     
-    # Enhanced table with actions
+    st.write(f"📊 **Showing {len(filtered_blobs)} files** (out of {len(blobs)} total)")
+    
+    # Comprehensive file table
     if filtered_blobs:
-        st.subheader("📋 Files with Actions")
+        st.subheader("📋 Comprehensive File Table")
         
-        # Display files with action buttons
-        for i, blob in enumerate(filtered_blobs[:50]):  # Limit to 50 for performance
-            col1, col2, col3, col4, col5 = st.columns([4, 1, 1, 1, 1])
-            
-            with col1:
-                # File info
-                size_mb = (blob.size / (1024*1024)) if blob.size else 0
-                st.write(f"**{blob.name}**")
-                st.caption(f"Size: {format_file_size(blob.size)} | Type: {get_detailed_file_type(blob.name)} | Updated: {format_datetime(blob.updated)}")
-            
-            with col2:
-                # Download button
-                if st.button("📥", key=f"download_{i}", help="Download file"):
-                    try:
-                        signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
-                        st.markdown(f"[Download]({signed_url})")
-                    except Exception as e:
-                        st.error(f"Error: {str(e)}")
-            
-            with col3:
-                # Rename button
-                if st.button("📝", key=f"rename_{i}", help="Rename file"):
-                    st.session_state[f"rename_mode_{i}"] = True
-                    st.session_state[f"rename_file_{i}"] = blob.name
-            
-            with col4:
-                # Delete button
-                if st.button("🗑️", key=f"delete_{i}", help="Delete file", type="secondary"):
-                    st.session_state[f"delete_file_{i}"] = blob.name
-            
-            with col5:
-                # Preview button (for images/videos)
-                if is_image_file(blob.name) or is_video_file(blob.name):
-                    if st.button("👁️", key=f"preview_{i}", help="Preview file"):
-                        st.session_state[f"preview_file_{i}"] = blob.name
+        # Table display options
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            show_limit = st.selectbox("Show files per page", [25, 50, 100, 200, "All"], index=1)
+        with col2:
+            sort_by = st.selectbox("Sort by", ["Name", "Size", "Updated", "Created", "Type"])
+        with col3:
+            sort_order = st.selectbox("Sort order", ["Ascending", "Descending"])
         
-        # Handle rename functionality
-        for i, blob in enumerate(filtered_blobs[:50]):
-            if hasattr(st.session_state, f"rename_mode_{i}") and st.session_state[f"rename_mode_{i}"]:
-                st.subheader(f"📝 Rename File: {blob.name}")
-                new_name = st.text_input("New filename:", value=blob.name, key=f"new_name_{i}")
-                
-                col_confirm, col_cancel = st.columns(2)
-                with col_confirm:
-                    if st.button("✅ Confirm Rename", key=f"confirm_rename_{i}"):
-                        try:
-                            old_blob = bucket.blob(blob.name)
-                            new_blob = bucket.blob(new_name)
-                            
-                            # Use copy_blob instead of download/upload to handle binary files
-                            bucket.copy_blob(old_blob, bucket, new_name)
-                            old_blob.delete()
-                            
-                            st.success(f"✅ Successfully renamed to: {new_name}")
-                            del st.session_state[f"rename_mode_{i}"]
-                            del st.session_state[f"rename_file_{i}"]
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"❌ Rename failed: {str(e)}")
-                            del st.session_state[f"rename_mode_{i}"]
-                            del st.session_state[f"rename_file_{i}"]
-                
-                with col_cancel:
-                    if st.button("❌ Cancel", key=f"cancel_rename_{i}"):
-                        del st.session_state[f"rename_mode_{i}"]
-                        del st.session_state[f"rename_file_{i}"]
-                        st.rerun()
+        # Apply sorting
+        if sort_by == "Name":
+            filtered_blobs = sorted(filtered_blobs, key=lambda x: x.name, reverse=(sort_order == "Descending"))
+        elif sort_by == "Size":
+            filtered_blobs = sorted(filtered_blobs, key=lambda x: x.size or 0, reverse=(sort_order == "Descending"))
+        elif sort_by == "Updated":
+            filtered_blobs = sorted(filtered_blobs, key=lambda x: x.updated or datetime.min, reverse=(sort_order == "Descending"))
+        elif sort_by == "Created":
+            filtered_blobs = sorted(filtered_blobs, key=lambda x: x.time_created or datetime.min, reverse=(sort_order == "Descending"))
+        elif sort_by == "Type":
+            filtered_blobs = sorted(filtered_blobs, key=lambda x: get_detailed_file_type(x.name), reverse=(sort_order == "Descending"))
         
-        # Handle delete functionality
-        for i, blob in enumerate(filtered_blobs[:50]):
-            if hasattr(st.session_state, f"delete_file_{i}") and st.session_state[f"delete_file_{i}"]:
-                st.subheader(f"🗑️ Delete File: {blob.name}")
-                st.warning(f"⚠️ **WARNING:** This will permanently delete the file: {blob.name}")
-                
-                # Show file details before deletion
-                size_mb = (blob.size / (1024*1024)) if blob.size else 0
-                st.write(f"**File Details:**")
-                st.write(f"- Size: {format_file_size(blob.size)}")
-                st.write(f"- Type: {get_detailed_file_type(blob.name)}")
-                st.write(f"- Created: {format_datetime(blob.time_created)}")
-                st.write(f"- Updated: {format_datetime(blob.updated)}")
-                
-                confirm_text = st.text_input("Type 'DELETE' to confirm:", placeholder="Type DELETE to confirm", key=f"confirm_delete_{i}")
-                col_confirm, col_cancel = st.columns(2)
-                
-                with col_confirm:
-                    if st.button("🗑️ DELETE FILE", key=f"confirm_delete_btn_{i}", type="primary"):
-                        if confirm_text == "DELETE":
-                            try:
-                                blob.delete()
-                                st.success(f"✅ Successfully deleted: {blob.name}")
-                                del st.session_state[f"delete_file_{i}"]
-                                st.rerun()
-                            except Exception as e:
-                                st.error(f"❌ Delete failed: {str(e)}")
-                                del st.session_state[f"delete_file_{i}"]
-                        else:
-                            st.error("❌ Please type 'DELETE' exactly to confirm")
-                
-                with col_cancel:
-                    if st.button("❌ Cancel", key=f"cancel_delete_{i}"):
-                        del st.session_state[f"delete_file_{i}"]
-                        st.rerun()
+        # Limit display
+        display_blobs = filtered_blobs
+        if show_limit != "All":
+            display_blobs = filtered_blobs[:show_limit]
         
-        # Handle preview functionality
-        for i, blob in enumerate(filtered_blobs[:50]):
-            if hasattr(st.session_state, f"preview_file_{i}") and st.session_state[f"preview_file_{i}"]:
-                st.subheader(f"👁️ Preview: {blob.name}")
-                
-                if is_image_file(blob.name):
-                    try:
-                        signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
-                        st.image(signed_url, caption=blob.name, use_column_width=True)
-                    except Exception as e:
-                        st.error(f"Could not load image: {str(e)}")
-                elif is_video_file(blob.name):
-                    try:
-                        signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
-                        st.video(signed_url)
-                    except Exception as e:
-                        st.error(f"Could not load video: {str(e)}")
-                else:
-                    st.info("Preview not available for this file type")
-                
-                # File details
-                st.write("**File Details:**")
-                size_mb = (blob.size / (1024*1024)) if blob.size else 0
-                st.write(f"- Size: {blob.size or 'Unknown'} bytes ({size_mb:.2f} MB)")
-                st.write(f"- Content Type: {blob.content_type or 'Unknown'}")
-                st.write(f"- Created: {blob.time_created or 'Unknown'}")
-                st.write(f"- Updated: {blob.updated or 'Unknown'}")
-                
-                if st.button("❌ Close Preview", key=f"close_preview_{i}"):
-                    del st.session_state[f"preview_file_{i}"]
-                    st.rerun()
+        # Create comprehensive dataframe
+        file_data = []
+        for blob in display_blobs:
+            try:
+                # Generate signed URL for download
+                signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+            except:
+                signed_url = "Error generating URL"
+            
+            file_data.append({
+                '📁 Name': blob.name,
+                '📊 Size': format_file_size(blob.size),
+                '📏 Size (MB)': round(blob.size / (1024*1024), 2) if blob.size else 0,
+                '🏷️ Type': get_detailed_file_type(blob.name),
+                '📅 Created': format_datetime(blob.time_created),
+                '🕒 Updated': format_datetime(blob.updated),
+                '📂 Folder': get_folder_path(blob.name) or 'Root',
+                '🔗 Download URL': signed_url,
+                '📄 Content Type': blob.content_type or 'Unknown',
+                '🔍 Extension': get_file_extension(blob.name) or 'No Extension',
+                '🖼️ Is Image': is_image_file(blob.name),
+                '🎥 Is Video': is_video_file(blob.name),
+                '🔐 MD5 Hash': blob.md5_hash or 'Unknown',
+                '🔢 CRC32C': blob.crc32c or 'Unknown'
+            })
         
-        # Export options
-        st.subheader("📊 Export Options")
-        col1, col2 = st.columns(2)
+        # Display the comprehensive table
+        if file_data:
+            df = pd.DataFrame(file_data)
+            
+            # Show table with all columns
+            st.dataframe(
+                df,
+                use_container_width=True,
+                height=600,
+                column_config={
+                    "📁 Name": st.column_config.TextColumn("File Name", width="large"),
+                    "📊 Size": st.column_config.TextColumn("Size", width="small"),
+                    "📏 Size (MB)": st.column_config.NumberColumn("Size (MB)", format="%.2f MB"),
+                    "🏷️ Type": st.column_config.TextColumn("File Type", width="medium"),
+                    "📅 Created": st.column_config.TextColumn("Created", width="medium"),
+                    "🕒 Updated": st.column_config.TextColumn("Updated", width="medium"),
+                    "📂 Folder": st.column_config.TextColumn("Folder", width="medium"),
+                    "🔗 Download URL": st.column_config.LinkColumn("Download Link", width="large"),
+                    "📄 Content Type": st.column_config.TextColumn("Content Type", width="medium"),
+                    "🔍 Extension": st.column_config.TextColumn("Extension", width="small"),
+                    "🖼️ Is Image": st.column_config.CheckboxColumn("Image"),
+                    "🎥 Is Video": st.column_config.CheckboxColumn("Video"),
+                    "🔐 MD5 Hash": st.column_config.TextColumn("MD5", width="medium"),
+                    "🔢 CRC32C": st.column_config.TextColumn("CRC32C", width="medium")
+                }
+            )
+            
+            # Show pagination info
+            if show_limit != "All" and len(filtered_blobs) > show_limit:
+                st.info(f"Showing {len(display_blobs)} of {len(filtered_blobs)} files. Use filters to narrow down results.")
+        
+        # Bulk actions section
+        st.subheader("⚡ Bulk Actions")
+        col1, col2, col3, col4, col5 = st.columns(5)
         
         with col1:
-            if st.button("📊 Export CSV"):
-                df = create_file_dataframe(filtered_blobs)
-                csv = df.to_csv(index=False)
-                st.download_button("Download CSV", csv, "files_data.csv", "text/csv")
+            if st.button("📥 Generate All Download Links", help="Generate download links for all visible files"):
+                try:
+                    urls = generate_signed_urls(display_blobs, expiration_hours=24)
+                    url_data = "\n".join([f"{url['filename']},{url['signed_url']}" for url in urls])
+                    st.download_button("📥 Download URLs CSV", url_data, "all_download_links.csv", "text/csv")
+                except Exception as e:
+                    st.error(f"Error generating URLs: {str(e)}")
         
         with col2:
-            if st.button("�� Export JSON"):
-                df = create_file_dataframe(filtered_blobs)
-                json_data = df.to_json(orient='records', indent=2)
-                st.download_button("Download JSON", json_data, "files_data.json", "application/json")
-
+            if st.button("📦 Create ZIP Package", help="Create ZIP file with all visible files"):
+                try:
+                    with st.spinner("Creating ZIP file..."):
+                        file_names = [blob.name for blob in display_blobs]
+                        zip_buffer = create_zip_file(file_names, bucket)
+                        st.download_button(
+                            f"📦 Download {len(file_names)} files as ZIP",
+                            zip_buffer.getvalue(),
+                            f"files_package_{len(file_names)}_items.zip",
+                            "application/zip"
+                        )
+                except Exception as e:
+                    st.error(f"Error creating ZIP: {str(e)}")
+        
+        with col3:
+            if st.button("📊 Export Full Data", help="Export all file metadata"):
+                try:
+                    df = create_file_dataframe(display_blobs)
+                    csv = df.to_csv(index=False)
+                    st.download_button("📊 Download Full Data CSV", csv, "complete_file_data.csv", "text/csv")
+                except Exception as e:
+                    st.error(f"Error exporting data: {str(e)}")
+        
+        with col4:
+            if st.button("🔗 Export URLs Only", help="Export just the download URLs"):
+                try:
+                    urls = generate_signed_urls(display_blobs, expiration_hours=24)
+                    url_list = "\n".join([url['signed_url'] for url in urls])
+                    st.download_button("�� Download URLs TXT", url_list, "download_urls.txt", "text/plain")
+                except Exception as e:
+                    st.error(f"Error generating URLs: {str(e)}")
+        
+        with col5:
+            if st.button("📋 Export File List", help="Export just the file names"):
+                try:
+                    file_list = "\n".join([blob.name for blob in display_blobs])
+                    st.download_button("📋 Download File List TXT", file_list, "file_list.txt", "text/plain")
+                except Exception as e:
+                    st.error(f"Error generating file list: {str(e)}")
+        
+        # Individual file actions
+        st.subheader("🔧 Individual File Actions")
+        st.write("Click on any file in the table above to perform individual actions:")
+        
+        # File selection for individual actions
+        selected_file = st.selectbox("Select a file for individual actions:", [""] + [blob.name for blob in display_blobs])
+        
+        if selected_file:
+            selected_blob = bucket.blob(selected_file)
+            if selected_blob.exists():
+                col1, col2, col3, col4 = st.columns(4)
+                
+                with col1:
+                    st.write("**File Details:**")
+                    st.write(f"📁 **Name:** {selected_blob.name}")
+                    st.write(f"📊 **Size:** {format_file_size(selected_blob.size)}")
+                    st.write(f"🏷️ **Type:** {get_detailed_file_type(selected_blob.name)}")
+                    st.write(f"📅 **Created:** {format_datetime(selected_blob.time_created)}")
+                    st.write(f"🕒 **Updated:** {format_datetime(selected_blob.updated)}")
+                
+                with col2:
+                    st.write("**Quick Actions:**")
+                    if st.button("📥 Download File", key="download_selected"):
+                        try:
+                            signed_url = selected_blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+                            st.markdown(f"[🔗 Download {selected_blob.name}]({signed_url})")
+                        except Exception as e:
+                            st.error(f"Error: {str(e)}")
+                    
+                    if st.button("��️ Preview File", key="preview_selected"):
+                        if is_image_file(selected_blob.name):
+                            try:
+                                signed_url = selected_blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+                                st.image(signed_url, caption=selected_blob.name, use_column_width=True)
+                            except Exception as e:
+                                st.error(f"Could not load image: {str(e)}")
+                        elif is_video_file(selected_blob.name):
+                            try:
+                                signed_url = selected_blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+                                st.video(signed_url)
+                            except Exception as e:
+                                st.error(f"Could not load video: {str(e)}")
+                        else:
+                            st.info("Preview not available for this file type")
+                
+                with col3:
+                    st.write("**File Management:**")
+                    if st.button("📝 Rename File", key="rename_selected"):
+                        st.session_state.rename_selected_file = selected_blob.name
+                    
+                    if st.button("🗑️ Delete File", key="delete_selected", type="secondary"):
+                        st.session_state.delete_selected_file = selected_blob.name
+                
+                with col4:
+                    st.write("**Technical Details:**")
+                    st.write(f"🔐 **MD5:** {selected_blob.md5_hash or 'Unknown'}")
+                    st.write(f"🔢 **CRC32C:** {selected_blob.crc32c or 'Unknown'}")
+                    st.write(f"📄 **Content Type:** {selected_blob.content_type or 'Unknown'}")
+                    st.write(f"🔍 **Extension:** {get_file_extension(selected_blob.name) or 'No Extension'}")
+        
+        # Handle rename functionality
+        if hasattr(st.session_state, 'rename_selected_file'):
+            st.subheader(f"📝 Rename File: {st.session_state.rename_selected_file}")
+            new_name = st.text_input("New filename:", value=st.session_state.rename_selected_file, key="rename_input_selected")
+            
+            col_confirm, col_cancel = st.columns(2)
+            with col_confirm:
+                if st.button("✅ Confirm Rename", key="confirm_rename_selected"):
+                    try:
+                        old_blob = bucket.blob(st.session_state.rename_selected_file)
+                        bucket.copy_blob(old_blob, bucket, new_name)
+                        old_blob.delete()
+                        st.success(f"✅ Successfully renamed to: {new_name}")
+                        del st.session_state.rename_selected_file
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Rename failed: {str(e)}")
+                        del st.session_state.rename_selected_file
+            
+            with col_cancel:
+                if st.button("❌ Cancel", key="cancel_rename_selected"):
+                    del st.session_state.rename_selected_file
+                    st.rerun()
+        
+        # Handle delete functionality
+        if hasattr(st.session_state, 'delete_selected_file'):
+            st.subheader(f"🗑️ Delete File: {st.session_state.delete_selected_file}")
+            st.warning(f"⚠️ **WARNING:** This will permanently delete the file: {st.session_state.delete_selected_file}")
+            
+            confirm_text = st.text_input("Type 'DELETE' to confirm:", placeholder="Type DELETE to confirm", key="confirm_delete_selected")
+            col_confirm, col_cancel = st.columns(2)
+            
+            with col_confirm:
+                if st.button("🗑️ DELETE FILE", key="confirm_delete_btn_selected", type="primary"):
+                    if confirm_text == "DELETE":
+                        try:
+                            blob = bucket.blob(st.session_state.delete_selected_file)
+                            blob.delete()
+                            st.success(f"✅ Successfully deleted: {st.session_state.delete_selected_file}")
+                            del st.session_state.delete_selected_file
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"❌ Delete failed: {str(e)}")
+                            del st.session_state.delete_selected_file
+                    else:
+                        st.error("❌ Please type 'DELETE' exactly to confirm")
+            
+            with col_cancel:
+                if st.button("❌ Cancel", key="cancel_delete_selected"):
+                    del st.session_state.delete_selected_file
+                    st.rerun()
+    
+    else:
+        st.info("No files found matching the selected filters. Try adjusting your filter criteria.")
 elif selected_menu == "🔍 Advanced Search & Preview":
     st.header("📂 Advanced Search & Preview")
     
@@ -1252,6 +1569,7 @@ elif selected_menu == "📤 Advanced Upload":
     upload_type = st.radio("Upload Type:", ["Single File", "Multiple Files", "Bulk Upload", "Smart Folder Upload (Anti-Duplicate)"])
     
     if upload_type == "Smart Folder Upload (Anti-Duplicate)":
+        show_large_file_upload_guidance()
         st.subheader("🧠 Smart Folder Upload with Duplicate Detection")
         st.info("💡 **Smart Upload:** Automatically skips duplicate files and resumes interrupted uploads.")
         
@@ -1376,7 +1694,7 @@ elif selected_menu == "📤 Advanced Upload":
                             # Upload file
                             blob = bucket.blob(remote_file_path)
                             with open(local_file_path, 'rb') as f:
-                                blob.upload_from_file(f)
+                                blob.upload_from_file(f, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                             uploaded_files.append(remote_file_path)
                             
                             if show_progress:
@@ -1475,7 +1793,7 @@ elif selected_menu == "📤 Advanced Upload":
             if st.button("📤 Upload File", type="primary"):
                 try:
                     blob = bucket.blob(final_path)
-                    blob.upload_from_file(uploaded_file, rewind=True)
+                    blob.upload_from_file(uploaded_file, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                     st.success(f"✅ Successfully uploaded: {final_path}")
                     st.rerun()
                 except Exception as e:
@@ -1546,7 +1864,7 @@ elif selected_menu == "📤 Advanced Upload":
                     status_text.text(f"Uploaded {uploaded}/{total} files")
             
             with st.spinner("Uploading large folder..."):
-                uploaded_files, failed_files = upload_folder_recursive(
+                uploaded_files, failed_files = upload_folder_with_media_detection(
                     bucket, folder_path, dest_folder_path, update_progress
                 )
             
@@ -1609,7 +1927,7 @@ elif selected_menu == "📤 Advanced Upload":
                     try:
                         final_path = folder_path + uploaded_file.name
                         blob = bucket.blob(final_path)
-                        blob.upload_from_file(uploaded_file, rewind=True)
+                        blob.upload_from_file(uploaded_file, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                         success_count += 1
                     except Exception as e:
                         error_count += 1
@@ -1672,7 +1990,7 @@ elif selected_menu == "📤 Advanced Upload":
                     try:
                         final_path = folder_path + uploaded_file.name
                         blob = bucket.blob(final_path)
-                        blob.upload_from_file(uploaded_file, rewind=True)
+                        blob.upload_from_file(uploaded_file, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                         success_count += 1
                     except Exception as e:
                         error_count += 1
@@ -1877,7 +2195,7 @@ elif selected_menu == "📤 Advanced Upload":
             if st.button("📤 Upload File", type="primary"):
                 try:
                     blob = bucket.blob(final_path)
-                    blob.upload_from_file(uploaded_file, rewind=True)
+                    blob.upload_from_file(uploaded_file, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                     st.success(f"✅ Successfully uploaded: {final_path}")
                     st.rerun()
                 except Exception as e:
@@ -1948,7 +2266,7 @@ elif selected_menu == "📤 Advanced Upload":
                     status_text.text(f"Uploaded {uploaded}/{total} files")
             
             with st.spinner("Uploading large folder..."):
-                uploaded_files, failed_files = upload_folder_recursive(
+                uploaded_files, failed_files = upload_folder_with_media_detection(
                     bucket, folder_path, dest_folder_path, update_progress
                 )
             
@@ -2011,7 +2329,7 @@ elif selected_menu == "📤 Advanced Upload":
                     try:
                         final_path = folder_path + uploaded_file.name
                         blob = bucket.blob(final_path)
-                        blob.upload_from_file(uploaded_file, rewind=True)
+                        blob.upload_from_file(uploaded_file, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                         success_count += 1
                     except Exception as e:
                         error_count += 1
@@ -2074,7 +2392,7 @@ elif selected_menu == "📤 Advanced Upload":
                     try:
                         final_path = folder_path + uploaded_file.name
                         blob = bucket.blob(final_path)
-                        blob.upload_from_file(uploaded_file, rewind=True)
+                        blob.upload_from_file(uploaded_file, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                         success_count += 1
                     except Exception as e:
                         error_count += 1
@@ -2417,7 +2735,7 @@ def upload_large_file_chunked(blob, file_data, chunk_size=8*1024*1024):  # 8MB c
     """Upload large file in chunks with progress tracking"""
     try:
         # For large files, use resumable upload
-        blob.upload_from_file(file_data, rewind=True)
+        blob.upload_from_file(file_data, rewind=True, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
         return True
     except Exception as e:
         st.error(f"Upload failed: {str(e)}")
@@ -2436,7 +2754,7 @@ def get_folder_size_mb(folder_path):
     except Exception:
         return 0
 
-def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progress_callback=None):
+def upload_folder_with_media_detection(bucket, local_folder_path, remote_folder_path, progress_callback=None):
     """Upload entire folder recursively to GCS"""
     uploaded_files = []
     failed_files = []
@@ -2453,7 +2771,7 @@ def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progr
                 try:
                     blob = bucket.blob(remote_file_path)
                     with open(local_file_path, 'rb') as f:
-                        blob.upload_from_file(f)
+                        blob.upload_from_file(f, timeout=600, retry=storage.retry.DEFAULT_RETRY.with_deadline(600))
                     uploaded_files.append(remote_file_path)
                     
                     if progress_callback:
@@ -2469,3 +2787,382 @@ def upload_folder_recursive(bucket, local_folder_path, remote_folder_path, progr
 
 
 # -------- Streamlit UI --------
+
+# Enhanced upload functions for large files
+def upload_large_file_enhanced(blob, file_path, max_retries=5, chunk_size=16*1024*1024, timeout=1800):
+    """
+    Enhanced upload function for large files with better timeout handling and retry mechanisms
+    """
+    file_size = os.path.getsize(file_path)
+    st.info(f"📁 Uploading large file: {os.path.basename(file_path)} ({format_file_size(file_size)})")
+    
+    # Create progress tracking
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    error_container = st.empty()
+    
+    for attempt in range(max_retries):
+        try:
+            # Reset socket timeout for each attempt
+            socket.setdefaulttimeout(timeout)
+            
+            # Configure blob for resumable upload
+            blob.chunk_size = chunk_size
+            
+            # Create a custom retry strategy with longer timeouts
+            custom_retry = storage.retry.DEFAULT_RETRY.with_deadline(timeout)
+            
+            with open(file_path, 'rb') as file_data:
+                # Use resumable upload with custom retry strategy
+                blob.upload_from_file(
+                    file_data,
+                    rewind=True,
+                    timeout=timeout,
+                    retry=custom_retry
+                )
+            
+            progress_bar.progress(1.0)
+            status_text.text("✅ Upload completed successfully!")
+            return True
+            
+        except (TimeoutError, socket.timeout, ConnectionError) as e:
+            error_container.warning(f"⏰ Timeout on attempt {attempt + 1}: {str(e)}")
+            if attempt < max_retries - 1:
+                wait_time = (attempt + 1) * 60  # Exponential backoff: 1min, 2min, 3min, 4min
+                status_text.text(f"🔄 Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+            else:
+                error_container.error(f"❌ Upload failed after {max_retries} attempts: {str(e)}")
+                return False
+                
+        except GoogleCloudError as e:
+            error_container.warning(f"☁️ Google Cloud error (attempt {attempt + 1}): {str(e)}")
+            if attempt < max_retries - 1:
+                wait_time = (attempt + 1) * 30
+                status_text.text(f"🔄 Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+            else:
+                error_container.error(f"❌ Upload failed after {max_retries} attempts: {str(e)}")
+                return False
+                
+        except Exception as e:
+            error_container.error(f"❌ Upload failed: {str(e)}")
+            return False
+    
+    return False
+
+def upload_large_file_chunked_enhanced(blob, file_path, chunk_size=16*1024*1024, max_retries=5):
+    """
+    Enhanced chunked upload with better error handling and progress tracking
+    """
+    try:
+        file_size = os.path.getsize(file_path)
+        st.info(f"📁 Chunked upload: {os.path.basename(file_path)} ({format_file_size(file_size)})")
+        
+        # Create progress bar
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+        
+        def progress_callback(bytes_uploaded, total_bytes):
+            progress = bytes_uploaded / total_bytes if total_bytes > 0 else 0
+            progress_bar.progress(progress)
+            status_text.text(f"Uploaded {format_file_size(bytes_uploaded)} / {format_file_size(total_bytes)}")
+        
+        # Configure blob for chunked upload
+        blob.chunk_size = chunk_size
+        
+        # Use resumable upload with extended timeout and retry
+        with open(file_path, 'rb') as file_data:
+            blob.upload_from_file(
+                file_data,
+                rewind=True,
+                timeout=1800,  # 30 minutes timeout
+                retry=storage.retry.DEFAULT_RETRY.with_deadline(1800)
+            )
+        
+        progress_bar.progress(1.0)
+        status_text.text("✅ Chunked upload completed!")
+        return True
+        
+    except Exception as e:
+        st.error(f"❌ Chunked upload failed: {str(e)}")
+        return False
+
+def upload_folder_with_media_detection(bucket, local_folder_path, remote_folder_path, progress_callback=None):
+    """
+    Enhanced folder upload with better error handling and retry mechanism for large files
+    """
+    uploaded_files = []
+    failed_files = []
+    retry_files = []
+    
+    try:
+        # First pass: try to upload all files
+        for root, dirs, files in os.walk(local_folder_path):
+            for file in files:
+                local_file_path = os.path.join(root, file)
+                file_size = os.path.getsize(local_file_path)
+                
+                # Calculate relative path
+                rel_path = os.path.relpath(local_file_path, local_folder_path)
+                remote_file_path = f"{remote_folder_path.rstrip('/')}/{rel_path.replace(os.sep, '/')}"
+                
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    
+                    # For large files (> 50MB), use enhanced chunked upload
+                    if file_size > 50 * 1024 * 1024:  # 50MB
+                        st.info(f"📁 Large file detected: {file} ({format_file_size(file_size)})")
+                        if upload_large_file_chunked_enhanced(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                            st.success(f"✅ Successfully uploaded large file: {file}")
+                        else:
+                            retry_files.append((local_file_path, remote_file_path, file_size))
+                    # For medium files (10-50MB), use enhanced upload with retry
+                    elif file_size > 10 * 1024 * 1024:  # 10MB
+                        st.info(f"📁 Medium file: {file} ({format_file_size(file_size)})")
+                        if upload_large_file_enhanced(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                        else:
+                            retry_files.append((local_file_path, remote_file_path, file_size))
+                    else:
+                        # For smaller files, use regular upload with extended timeout
+                        with open(local_file_path, 'rb') as f:
+                            blob.upload_from_file(f, timeout=600)  # 10 minutes timeout
+                        uploaded_files.append(remote_file_path)
+                    
+                    if progress_callback:
+                        progress_callback(len(uploaded_files), len(uploaded_files) + len(failed_files) + len(retry_files))
+                        
+                except (TimeoutError, socket.timeout, ConnectionError) as e:
+                    st.warning(f"⏰ Timeout uploading {file}: {str(e)}")
+                    retry_files.append((local_file_path, remote_file_path, file_size))
+                    
+                except Exception as e:
+                    st.error(f"❌ Failed to upload {file}: {str(e)}")
+                    failed_files.append((local_file_path, str(e)))
+        
+        # Second pass: retry failed files with different strategy
+        if retry_files:
+            st.info(f"🔄 Retrying {len(retry_files)} files with enhanced method...")
+            
+            for local_file_path, remote_file_path, file_size in retry_files:
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    
+                    # Use enhanced chunked upload with longer timeout
+                    if upload_large_file_chunked_enhanced(blob, local_file_path):
+                        uploaded_files.append(remote_file_path)
+                        st.success(f"✅ Successfully uploaded (retry): {os.path.basename(local_file_path)}")
+                    else:
+                        failed_files.append((local_file_path, "Retry failed"))
+                        
+                except Exception as e:
+                    st.error(f"❌ Retry failed for {os.path.basename(local_file_path)}: {str(e)}")
+                    failed_files.append((local_file_path, str(e)))
+                    
+    except Exception as e:
+        st.error(f"❌ Folder upload failed: {str(e)}")
+    
+    return uploaded_files, failed_files
+
+
+# Specialized function for large audio/video files
+def upload_large_media_file(blob, file_path, max_retries=7, chunk_size=32*1024*1024, timeout=3600):
+    """
+    Specialized upload function for large media files (audio/video) with extended timeouts
+    """
+    file_size = os.path.getsize(file_path)
+    file_name = os.path.basename(file_path)
+    
+    st.info(f"🎵 Uploading large media file: {file_name} ({format_file_size(file_size)})")
+    st.info(f"⏱️ This may take several minutes for large files...")
+    
+    # Create progress tracking
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    error_container = st.empty()
+    
+    for attempt in range(max_retries):
+        try:
+            # Set very long timeout for large media files
+            socket.setdefaulttimeout(timeout)
+            
+            # Configure blob for large file upload
+            blob.chunk_size = chunk_size
+            
+            # Create custom retry strategy with very long deadline
+            custom_retry = storage.retry.DEFAULT_RETRY.with_deadline(timeout)
+            
+            with open(file_path, 'rb') as file_data:
+                # Use resumable upload with very long timeout
+                blob.upload_from_file(
+                    file_data,
+                    rewind=True,
+                    timeout=timeout,
+                    retry=custom_retry
+                )
+            
+            progress_bar.progress(1.0)
+            status_text.text("✅ Large media file uploaded successfully!")
+            return True
+            
+        except (TimeoutError, socket.timeout, ConnectionError) as e:
+            error_container.warning(f"⏰ Timeout on attempt {attempt + 1}: {str(e)}")
+            if attempt < max_retries - 1:
+                # Longer wait times for media files
+                wait_time = (attempt + 1) * 120  # 2min, 4min, 6min, 8min, 10min, 12min
+                status_text.text(f"🔄 Retrying in {wait_time} seconds... (Large file upload)")
+                time.sleep(wait_time)
+            else:
+                error_container.error(f"❌ Upload failed after {max_retries} attempts: {str(e)}")
+                return False
+                
+        except GoogleCloudError as e:
+            error_container.warning(f"☁️ Google Cloud error (attempt {attempt + 1}): {str(e)}")
+            if attempt < max_retries - 1:
+                wait_time = (attempt + 1) * 60
+                status_text.text(f"🔄 Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+            else:
+                error_container.error(f"❌ Upload failed after {max_retries} attempts: {str(e)}")
+                return False
+                
+        except Exception as e:
+            error_container.error(f"❌ Upload failed: {str(e)}")
+            return False
+    
+    return False
+
+# Enhanced folder upload that detects media files and uses specialized upload
+def upload_folder_with_media_detection(bucket, local_folder_path, remote_folder_path, progress_callback=None):
+    """
+    Enhanced folder upload that automatically detects large media files and uses specialized upload
+    """
+    uploaded_files = []
+    failed_files = []
+    retry_files = []
+    
+    # Media file extensions
+    media_extensions = {'.mp3', '.mp4', '.avi', '.mov', '.wmv', '.flv', '.webm', '.mkv', '.m4v', '.3gp', '.ogv', '.wav', '.flac', '.aac', '.ogg', '.wma', '.m4a'}
+    
+    try:
+        for root, dirs, files in os.walk(local_folder_path):
+            for file in files:
+                local_file_path = os.path.join(root, file)
+                file_size = os.path.getsize(local_file_path)
+                file_ext = os.path.splitext(file)[1].lower()
+                
+                # Calculate relative path
+                rel_path = os.path.relpath(local_file_path, local_folder_path)
+                remote_file_path = f"{remote_folder_path.rstrip('/')}/{rel_path.replace(os.sep, '/')}"
+                
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    
+                    # For large media files (> 20MB), use specialized media upload
+                    if file_ext in media_extensions and file_size > 20 * 1024 * 1024:  # 20MB
+                        st.info(f"🎵 Large media file detected: {file} ({format_file_size(file_size)})")
+                        if upload_large_media_file(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                            st.success(f"✅ Successfully uploaded large media file: {file}")
+                        else:
+                            retry_files.append((local_file_path, remote_file_path, file_size))
+                    # For very large files (> 100MB), use enhanced chunked upload
+                    elif file_size > 100 * 1024 * 1024:  # 100MB
+                        st.info(f"📁 Very large file detected: {file} ({format_file_size(file_size)})")
+                        if upload_large_file_chunked_enhanced(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                            st.success(f"✅ Successfully uploaded very large file: {file}")
+                        else:
+                            retry_files.append((local_file_path, remote_file_path, file_size))
+                    # For large files (50-100MB), use enhanced upload
+                    elif file_size > 50 * 1024 * 1024:  # 50MB
+                        st.info(f"📁 Large file detected: {file} ({format_file_size(file_size)})")
+                        if upload_large_file_enhanced(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                        else:
+                            retry_files.append((local_file_path, remote_file_path, file_size))
+                    # For medium files (10-50MB), use enhanced upload with retry
+                    elif file_size > 10 * 1024 * 1024:  # 10MB
+                        st.info(f"📁 Medium file: {file} ({format_file_size(file_size)})")
+                        if upload_large_file_enhanced(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                        else:
+                            retry_files.append((local_file_path, remote_file_path, file_size))
+                    else:
+                        # For smaller files, use regular upload with extended timeout
+                        with open(local_file_path, 'rb') as f:
+                            blob.upload_from_file(f, timeout=600)  # 10 minutes timeout
+                        uploaded_files.append(remote_file_path)
+                    
+                    if progress_callback:
+                        progress_callback(len(uploaded_files), len(uploaded_files) + len(failed_files) + len(retry_files))
+                        
+                except (TimeoutError, socket.timeout, ConnectionError) as e:
+                    st.warning(f"⏰ Timeout uploading {file}: {str(e)}")
+                    retry_files.append((local_file_path, remote_file_path, file_size))
+                    
+                except Exception as e:
+                    st.error(f"❌ Failed to upload {file}: {str(e)}")
+                    failed_files.append((local_file_path, str(e)))
+        
+        # Second pass: retry failed files with different strategy
+        if retry_files:
+            st.info(f"🔄 Retrying {len(retry_files)} files with enhanced method...")
+            
+            for local_file_path, remote_file_path, file_size in retry_files:
+                try:
+                    blob = bucket.blob(remote_file_path)
+                    file_ext = os.path.splitext(local_file_path)[1].lower()
+                    
+                    # Use specialized media upload for media files
+                    if file_ext in media_extensions:
+                        if upload_large_media_file(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                            st.success(f"✅ Successfully uploaded (retry): {os.path.basename(local_file_path)}")
+                        else:
+                            failed_files.append((local_file_path, "Media retry failed"))
+                    else:
+                        # Use enhanced chunked upload for other files
+                        if upload_large_file_chunked_enhanced(blob, local_file_path):
+                            uploaded_files.append(remote_file_path)
+                            st.success(f"✅ Successfully uploaded (retry): {os.path.basename(local_file_path)}")
+                        else:
+                            failed_files.append((local_file_path, "Retry failed"))
+                        
+                except Exception as e:
+                    st.error(f"❌ Retry failed for {os.path.basename(local_file_path)}: {str(e)}")
+                    failed_files.append((local_file_path, str(e)))
+                    
+    except Exception as e:
+        st.error(f"❌ Folder upload failed: {str(e)}")
+    
+    return uploaded_files, failed_files
+
+
+# Add upload configuration options
+def get_upload_config():
+    """
+    Get upload configuration based on file size and type
+    """
+    return {
+        'small_files': {'timeout': 300, 'chunk_size': 8*1024*1024, 'max_retries': 3},
+        'medium_files': {'timeout': 600, 'chunk_size': 16*1024*1024, 'max_retries': 5},
+        'large_files': {'timeout': 1800, 'chunk_size': 32*1024*1024, 'max_retries': 7},
+        'media_files': {'timeout': 3600, 'chunk_size': 64*1024*1024, 'max_retries': 7}
+    }
+
+def smart_upload_file(blob, file_path):
+    """
+    Smart upload that automatically selects the best upload method based on file characteristics
+    """
+    file_size = os.path.getsize(file_path)
+    file_name = os.path.basename(file_path)
+    file_ext = os.path.splitext(file_path)[1].lower()
+    
+    # Media file extensions
+    media_extensions = {'.mp3', '.mp4', '.avi', '.mov', '.wmv', '.flv', '.webm', '.mkv', '.m4v', '.3gp', '.ogv', '.wav', '.flac', '.aac', '.ogg', '.wma', '.m4a'}
+    
+    st.info(f"📁 Smart upload: {file_name} ({format_file_size(file_size)})")
+    
