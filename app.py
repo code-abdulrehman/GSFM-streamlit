@@ -730,21 +730,159 @@ elif selected_menu == "📊 Dashboard":
     
     st.write(f"Showing {len(filtered_blobs)} files")
     
-    # Create and display table
+    # Enhanced table with actions
     if filtered_blobs:
-        df = create_file_dataframe(filtered_blobs)
+        st.subheader("📋 Files with Actions")
         
-        # Display options
-        col1, col2 = st.columns([3, 1])
+        # Display files with action buttons
+        for i, blob in enumerate(filtered_blobs[:50]):  # Limit to 50 for performance
+            col1, col2, col3, col4, col5 = st.columns([4, 1, 1, 1, 1])
+            
+            with col1:
+                # File info
+                size_mb = (blob.size / (1024*1024)) if blob.size else 0
+                st.write(f"**{blob.name}**")
+                st.caption(f"Size: {format_file_size(blob.size)} | Type: {get_detailed_file_type(blob.name)} | Updated: {format_datetime(blob.updated)}")
+            
+            with col2:
+                # Download button
+                if st.button("📥", key=f"download_{i}", help="Download file"):
+                    try:
+                        signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+                        st.markdown(f"[Download]({signed_url})")
+                    except Exception as e:
+                        st.error(f"Error: {str(e)}")
+            
+            with col3:
+                # Rename button
+                if st.button("📝", key=f"rename_{i}", help="Rename file"):
+                    st.session_state[f"rename_mode_{i}"] = True
+                    st.session_state[f"rename_file_{i}"] = blob.name
+            
+            with col4:
+                # Delete button
+                if st.button("🗑️", key=f"delete_{i}", help="Delete file", type="secondary"):
+                    st.session_state[f"delete_file_{i}"] = blob.name
+            
+            with col5:
+                # Preview button (for images/videos)
+                if is_image_file(blob.name) or is_video_file(blob.name):
+                    if st.button("👁️", key=f"preview_{i}", help="Preview file"):
+                        st.session_state[f"preview_file_{i}"] = blob.name
+        
+        # Handle rename functionality
+        for i, blob in enumerate(filtered_blobs[:50]):
+            if hasattr(st.session_state, f"rename_mode_{i}") and st.session_state[f"rename_mode_{i}"]:
+                st.subheader(f"📝 Rename File: {blob.name}")
+                new_name = st.text_input("New filename:", value=blob.name, key=f"new_name_{i}")
+                
+                col_confirm, col_cancel = st.columns(2)
+                with col_confirm:
+                    if st.button("✅ Confirm Rename", key=f"confirm_rename_{i}"):
+                        try:
+                            old_blob = bucket.blob(blob.name)
+                            new_blob = bucket.blob(new_name)
+                            
+                            # Use copy_blob instead of download/upload to handle binary files
+                            bucket.copy_blob(old_blob, bucket, new_name)
+                            old_blob.delete()
+                            
+                            st.success(f"✅ Successfully renamed to: {new_name}")
+                            del st.session_state[f"rename_mode_{i}"]
+                            del st.session_state[f"rename_file_{i}"]
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"❌ Rename failed: {str(e)}")
+                            del st.session_state[f"rename_mode_{i}"]
+                            del st.session_state[f"rename_file_{i}"]
+                
+                with col_cancel:
+                    if st.button("❌ Cancel", key=f"cancel_rename_{i}"):
+                        del st.session_state[f"rename_mode_{i}"]
+                        del st.session_state[f"rename_file_{i}"]
+                        st.rerun()
+        
+        # Handle delete functionality
+        for i, blob in enumerate(filtered_blobs[:50]):
+            if hasattr(st.session_state, f"delete_file_{i}") and st.session_state[f"delete_file_{i}"]:
+                st.subheader(f"🗑️ Delete File: {blob.name}")
+                st.warning(f"⚠️ **WARNING:** This will permanently delete the file: {blob.name}")
+                
+                # Show file details before deletion
+                size_mb = (blob.size / (1024*1024)) if blob.size else 0
+                st.write(f"**File Details:**")
+                st.write(f"- Size: {format_file_size(blob.size)}")
+                st.write(f"- Type: {get_detailed_file_type(blob.name)}")
+                st.write(f"- Created: {format_datetime(blob.time_created)}")
+                st.write(f"- Updated: {format_datetime(blob.updated)}")
+                
+                confirm_text = st.text_input("Type 'DELETE' to confirm:", placeholder="Type DELETE to confirm", key=f"confirm_delete_{i}")
+                col_confirm, col_cancel = st.columns(2)
+                
+                with col_confirm:
+                    if st.button("🗑️ DELETE FILE", key=f"confirm_delete_btn_{i}", type="primary"):
+                        if confirm_text == "DELETE":
+                            try:
+                                blob.delete()
+                                st.success(f"✅ Successfully deleted: {blob.name}")
+                                del st.session_state[f"delete_file_{i}"]
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"❌ Delete failed: {str(e)}")
+                                del st.session_state[f"delete_file_{i}"]
+                        else:
+                            st.error("❌ Please type 'DELETE' exactly to confirm")
+                
+                with col_cancel:
+                    if st.button("❌ Cancel", key=f"cancel_delete_{i}"):
+                        del st.session_state[f"delete_file_{i}"]
+                        st.rerun()
+        
+        # Handle preview functionality
+        for i, blob in enumerate(filtered_blobs[:50]):
+            if hasattr(st.session_state, f"preview_file_{i}") and st.session_state[f"preview_file_{i}"]:
+                st.subheader(f"👁️ Preview: {blob.name}")
+                
+                if is_image_file(blob.name):
+                    try:
+                        signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+                        st.image(signed_url, caption=blob.name, use_column_width=True)
+                    except Exception as e:
+                        st.error(f"Could not load image: {str(e)}")
+                elif is_video_file(blob.name):
+                    try:
+                        signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+                        st.video(signed_url)
+                    except Exception as e:
+                        st.error(f"Could not load video: {str(e)}")
+                else:
+                    st.info("Preview not available for this file type")
+                
+                # File details
+                st.write("**File Details:**")
+                size_mb = (blob.size / (1024*1024)) if blob.size else 0
+                st.write(f"- Size: {blob.size or 'Unknown'} bytes ({size_mb:.2f} MB)")
+                st.write(f"- Content Type: {blob.content_type or 'Unknown'}")
+                st.write(f"- Created: {blob.time_created or 'Unknown'}")
+                st.write(f"- Updated: {blob.updated or 'Unknown'}")
+                
+                if st.button("❌ Close Preview", key=f"close_preview_{i}"):
+                    del st.session_state[f"preview_file_{i}"]
+                    st.rerun()
+        
+        # Export options
+        st.subheader("📊 Export Options")
+        col1, col2 = st.columns(2)
+        
         with col1:
-            st.dataframe(df, use_container_width=True, height=400)
-        with col2:
-            st.subheader("Export Options")
             if st.button("📊 Export CSV"):
+                df = create_file_dataframe(filtered_blobs)
                 csv = df.to_csv(index=False)
                 st.download_button("Download CSV", csv, "files_data.csv", "text/csv")
-            
-            if st.button("📋 Export JSON"):
+        
+        with col2:
+            if st.button("�� Export JSON"):
+                df = create_file_dataframe(filtered_blobs)
                 json_data = df.to_json(orient='records', indent=2)
                 st.download_button("Download JSON", json_data, "files_data.json", "application/json")
 
@@ -791,20 +929,115 @@ elif selected_menu == "🔍 Advanced Search & Preview":
         st.write(f"Found {len(results)} matching files")
         
         if results:
-            # File selection with checkboxes
-            st.subheader("📋 Select Files")
+            # Enhanced file display with individual actions
+            st.subheader("📋 Search Results with Actions")
             selected_files = []
             
             for i, blob in enumerate(results[:50]):  # Limit to 50 for performance
-                col1, col2, col3 = st.columns([1, 3, 1])
+                col1, col2, col3, col4, col5, col6 = st.columns([1, 3, 1, 1, 1, 1])
+                
                 with col1:
                     if st.checkbox("", key=f"select_{i}"):
                         selected_files.append(blob.name)
+                
                 with col2:
-                    st.write(f"📄 {blob.name}")
+                    # File info with better formatting
+                    size_mb = (blob.size / (1024*1024)) if blob.size else 0
+                    st.write(f"📄 **{blob.name}**")
+                    st.caption(f"Size: {format_file_size(blob.size)} | Type: {get_detailed_file_type(blob.name)}")
+                
                 with col3:
-                    if st.button("👁️ Preview", key=f"preview_{i}"):
+                    # Download button
+                    if st.button("📥", key=f"download_{i}", help="Download file"):
+                        try:
+                            signed_url = blob.generate_signed_url(expiration=timedelta(hours=1), method="GET")
+                            st.markdown(f"[Download]({signed_url})")
+                        except Exception as e:
+                            st.error(f"Error: {str(e)}")
+                
+                with col4:
+                    # Preview button
+                    if st.button("👁️", key=f"preview_{i}", help="Preview file"):
                         st.session_state.preview_file = blob.name
+                
+                with col5:
+                    # Rename button
+                    if st.button("📝", key=f"rename_{i}", help="Rename file"):
+                        st.session_state[f"rename_mode_{i}"] = True
+                        st.session_state[f"rename_file_{i}"] = blob.name
+                
+                with col6:
+                    # Delete button
+                    if st.button("🗑️", key=f"delete_{i}", help="Delete file", type="secondary"):
+                        st.session_state[f"delete_file_{i}"] = blob.name
+            
+            # Handle rename functionality
+            for i, blob in enumerate(results[:50]):
+                if hasattr(st.session_state, f"rename_mode_{i}") and st.session_state[f"rename_mode_{i}"]:
+                    st.subheader(f"📝 Rename File: {blob.name}")
+                    new_name = st.text_input("New filename:", value=blob.name, key=f"new_name_{i}")
+                    
+                    col_confirm, col_cancel = st.columns(2)
+                    with col_confirm:
+                        if st.button("✅ Confirm Rename", key=f"confirm_rename_{i}"):
+                            try:
+                                old_blob = bucket.blob(blob.name)
+                                new_blob = bucket.blob(new_name)
+                                
+                                # Use copy_blob instead of download/upload to handle binary files
+                                bucket.copy_blob(old_blob, bucket, new_name)
+                                old_blob.delete()
+                                
+                                st.success(f"✅ Successfully renamed to: {new_name}")
+                                del st.session_state[f"rename_mode_{i}"]
+                                del st.session_state[f"rename_file_{i}"]
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"❌ Rename failed: {str(e)}")
+                                del st.session_state[f"rename_mode_{i}"]
+                                del st.session_state[f"rename_file_{i}"]
+                    
+                    with col_cancel:
+                        if st.button("❌ Cancel", key=f"cancel_rename_{i}"):
+                            del st.session_state[f"rename_mode_{i}"]
+                            del st.session_state[f"rename_file_{i}"]
+                            st.rerun()
+            
+            # Handle delete functionality
+            for i, blob in enumerate(results[:50]):
+                if hasattr(st.session_state, f"delete_file_{i}") and st.session_state[f"delete_file_{i}"]:
+                    st.subheader(f"🗑️ Delete File: {blob.name}")
+                    st.warning(f"⚠️ **WARNING:** This will permanently delete the file: {blob.name}")
+                    
+                    # Show file details before deletion
+                    size_mb = (blob.size / (1024*1024)) if blob.size else 0
+                    st.write(f"**File Details:**")
+                    st.write(f"- Size: {format_file_size(blob.size)}")
+                    st.write(f"- Type: {get_detailed_file_type(blob.name)}")
+                    st.write(f"- Created: {format_datetime(blob.time_created)}")
+                    st.write(f"- Updated: {format_datetime(blob.updated)}")
+                    
+                    confirm_text = st.text_input("Type 'DELETE' to confirm:", placeholder="Type DELETE to confirm", key=f"confirm_delete_{i}")
+                    col_confirm, col_cancel = st.columns(2)
+                    
+                    with col_confirm:
+                        if st.button("🗑️ DELETE FILE", key=f"confirm_delete_btn_{i}", type="primary"):
+                            if confirm_text == "DELETE":
+                                try:
+                                    blob.delete()
+                                    st.success(f"✅ Successfully deleted: {blob.name}")
+                                    del st.session_state[f"delete_file_{i}"]
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"❌ Delete failed: {str(e)}")
+                                    del st.session_state[f"delete_file_{i}"]
+                            else:
+                                st.error("❌ Please type 'DELETE' exactly to confirm")
+                    
+                    with col_cancel:
+                        if st.button("❌ Cancel", key=f"cancel_delete_{i}"):
+                            del st.session_state[f"delete_file_{i}"]
+                            st.rerun()
             
             # Preview section
             if hasattr(st.session_state, 'preview_file'):
@@ -834,11 +1067,15 @@ elif selected_menu == "🔍 Advanced Search & Preview":
                 st.write(f"- Content Type: {preview_blob.content_type or 'Unknown'}")
                 st.write(f"- Created: {preview_blob.time_created or 'Unknown'}")
                 st.write(f"- Updated: {preview_blob.updated or 'Unknown'}")
+                
+                if st.button("❌ Close Preview", key="close_preview"):
+                    del st.session_state.preview_file
+                    st.rerun()
             
             # Bulk actions for selected files
             if selected_files:
                 st.subheader("⚡ Bulk Actions")
-                col1, col2, col3 = st.columns(3)
+                col1, col2, col3, col4 = st.columns(4)
                 
                 with col1:
                     if st.button("📥 Download Selected"):
@@ -871,7 +1108,590 @@ elif selected_menu == "🔍 Advanced Search & Preview":
                         metadata_df = create_file_dataframe(selected_blobs)
                         csv = metadata_df.to_csv(index=False)
                         st.download_button("Download Metadata CSV", csv, "selected_files_metadata.csv", "text/csv")
+                
+                with col4:
+                    if st.button("🗑️ Delete Selected", type="secondary"):
+                        st.session_state.bulk_delete_files = selected_files
+elif selected_menu == "📥 Bulk Download":
+    st.header("📥 Bulk Download")
+    
+    # Download options
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        download_type = st.radio("Download Type", ["By Folder", "By Selection", "By Date Range", "By File Type"])
+    
+    with col2:
+        if download_type == "By Folder":
+            folders = list(set(get_folder_path(blob.name) for blob in blobs if get_folder_path(blob.name)))
+            selected_folder = st.selectbox("Select Folder", folders)
+            if selected_folder:
+                folder_files = [blob.name for blob in blobs if get_folder_path(blob.name) == selected_folder]
+                st.write(f"Files in folder: {len(folder_files)}")
+        
+        elif download_type == "By File Type":
+            file_type = st.selectbox("File Type", ["Images", "Videos", "Documents", "All"])
+            if file_type == "Images":
+                type_files = [blob.name for blob in blobs if is_image_file(blob.name)]
+            elif file_type == "Videos":
+                type_files = [blob.name for blob in blobs if is_video_file(blob.name)]
+            elif file_type == "Documents":
+                doc_extensions = {'.pdf', '.doc', '.docx', '.txt', '.rtf', '.odt'}
+                type_files = [blob.name for blob in blobs if get_file_extension(blob.name) in doc_extensions]
+            else:
+                type_files = [blob.name for blob in blobs]
+            st.write(f"Files of type {file_type}: {len(type_files)}")
+        
+        elif download_type == "By Date Range":
+            col1, col2 = st.columns(2)
+            with col1:
+                start_date = st.date_input("Start Date")
+            with col2:
+                end_date = st.date_input("End Date")
+            if start_date and end_date:
+                date_files = [blob.name for blob in blobs if blob.updated and start_date <= blob.updated.date() <= end_date]
+                st.write(f"Files in date range: {len(date_files)}")
+    
+    # Download button
+    if st.button("📦 Create Download Package"):
+        if download_type == "By Folder" and selected_folder:
+            files_to_download = folder_files
+        elif download_type == "By File Type":
+            files_to_download = type_files
+        elif download_type == "By Date Range" and start_date and end_date:
+            files_to_download = date_files
+        else:
+            st.warning("Please select appropriate options")
+            files_to_download = []
+        
+        if files_to_download:
+            with st.spinner(f"Creating zip file with {len(files_to_download)} files..."):
+                zip_buffer = create_zip_file(files_to_download, bucket)
+                st.download_button(
+                    f"📦 Download {len(files_to_download)} files",
+                    zip_buffer.getvalue(),
+                    f"bulk_download_{download_type.lower().replace(' ', '_')}.zip",
+                    "application/zip"
+                )
 
+elif selected_menu == "🔗 Export Links & Metadata":
+    st.header("🔗 Export Links & Metadata")
+    
+    # Export options
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        export_type = st.selectbox("Export Type", [
+            "Private Signed URLs",
+            "Public URLs (if bucket is public)",
+            "File Names Only",
+            "Complete Metadata",
+            "All Data (CSV)",
+            "All Data (JSON)"
+        ])
+    
+    with col2:
+        expiration_hours = st.number_input("URL Expiration (hours)", min_value=1, max_value=24, value=1)
+    
+    # File selection
+    st.subheader("📋 Select Files to Export")
+    select_all = st.checkbox("Select All Files")
+    
+    if select_all:
+        selected_files = [blob.name for blob in blobs]
+    else:
+        # Manual selection
+        selected_files = []
+        for i, blob in enumerate(blobs[:100]):  # Limit for performance
+            if st.checkbox(blob.name, key=f"export_{i}"):
+                selected_files.append(blob.name)
+    
+    st.write(f"Selected {len(selected_files)} files")
+    
+    if selected_files and st.button("📤 Generate Export"):
+        selected_blobs = [bucket.blob(name) for name in selected_files]
+        
+        if export_type == "Private Signed URLs":
+            urls = generate_signed_urls(selected_blobs, expiration_hours)
+            export_data = "\n".join([f"{url['filename']},{url['signed_url']}" for url in urls])
+            st.download_button("Download URLs CSV", export_data, "signed_urls.csv", "text/csv")
+            
+        elif export_type == "File Names Only":
+            names_data = "\n".join(selected_files)
+            st.download_button("Download Names TXT", names_data, "file_names.txt", "text/plain")
+            
+        elif export_type == "Complete Metadata":
+            df = create_file_dataframe(selected_blobs)
+            csv = df.to_csv(index=False)
+            st.download_button("Download Metadata CSV", csv, "complete_metadata.csv", "text/csv")
+            
+        elif export_type == "All Data (CSV)":
+            df = create_file_dataframe(selected_blobs)
+            # Add signed URLs
+            urls = generate_signed_urls(selected_blobs, expiration_hours)
+            url_dict = {url['filename']: url['signed_url'] for url in urls}
+            df['Signed URL'] = df['Name'].map(url_dict)
+            csv = df.to_csv(index=False)
+            st.download_button("Download All Data CSV", csv, "all_data.csv", "text/csv")
+            
+        elif export_type == "All Data (JSON)":
+            df = create_file_dataframe(selected_blobs)
+            urls = generate_signed_urls(selected_blobs, expiration_hours)
+            url_dict = {url['filename']: url['signed_url'] for url in urls}
+            df['Signed URL'] = df['Name'].map(url_dict)
+            json_data = df.to_json(orient='records', indent=2)
+            st.download_button("Download All Data JSON", json_data, "all_data.json", "application/json")
+
+elif selected_menu == "📤 Advanced Upload":
+    st.header("📤 Advanced Upload")
+    
+    # Get all folders for selection
+    all_folders = get_all_folders(blobs)
+    
+    # Upload type selection
+    upload_type = st.radio("Upload Type:", ["Single File", "Multiple Files", "Bulk Upload", "Smart Folder Upload (Anti-Duplicate)"])
+    
+    if upload_type == "Smart Folder Upload (Anti-Duplicate)":
+        st.subheader("🧠 Smart Folder Upload with Duplicate Detection")
+        st.info("💡 **Smart Upload:** Automatically skips duplicate files and resumes interrupted uploads.")
+        
+        col1, col2 = st.columns([2, 1])
+        
+        with col1:
+            st.write("**Select Local Folder:**")
+            folder_path = st.text_input("Enter full path to local folder:", placeholder="/home/user/Documents/MyFolder", key="smart_folder_path")
+            
+            if folder_path and os.path.exists(folder_path):
+                folder_size = get_folder_size_mb(folder_path)
+                st.write(f"📊 **Folder Size:** {folder_size:.2f} MB")
+                
+                # Count total files
+                total_files = 0
+                for root, dirs, files in os.walk(folder_path):
+                    total_files += len(files)
+                st.write(f"📁 **Total Files:** {total_files}")
+                
+                if folder_size > 200:
+                    st.warning("⚠️ Large folder detected. Upload may take time.")
+                
+                # Show folder contents preview
+                with st.expander("📋 Preview Folder Contents"):
+                    try:
+                        file_count = 0
+                        for root, dirs, files in os.walk(folder_path):
+                            for file in files[:20]:
+                                st.write(f"• {file}")
+                                file_count += 1
+                        if file_count > 20:
+                            st.write(f"... and {file_count - 20} more files")
+                    except Exception as e:
+                        st.error(f"Error reading folder: {str(e)}")
+        
+        with col2:
+            st.write("**Destination in Cloud:**")
+            dest_option = st.radio("Destination:", ["Root Directory", "Select Existing Folder", "Create New Folder"], key="smart_dest")
+            
+            if dest_option == "Select Existing Folder":
+                if all_folders:
+                    selected_folder = st.selectbox("Choose folder:", all_folders, key="smart_select")
+                    dest_folder_path = selected_folder + "/" if selected_folder else ""
+                else:
+                    st.info("No folders available")
+                    dest_folder_path = ""
+            elif dest_option == "Create New Folder":
+                new_folder = st.text_input("New folder name:", placeholder="smart_upload_folder", key="smart_new")
+                dest_folder_path = new_folder + "/" if new_folder else ""
+            else:
+                dest_folder_path = ""
+            
+            # Smart upload options
+            st.write("**Smart Upload Options:**")
+            avoid_duplicates = st.checkbox("🚫 Avoid Duplicates (Skip existing files)", value=True, key="avoid_duplicates")
+            resume_upload = st.checkbox("🔄 Resume Interrupted Uploads", value=True, key="resume_upload")
+            show_progress = st.checkbox("📊 Show Detailed Progress", value=True, key="show_progress")
+        
+        # Smart upload button
+        if st.button("🚀 Start Smart Upload", type="primary", key="smart_upload_btn") and folder_path and os.path.exists(folder_path):
+            if not dest_folder_path:
+                dest_folder_path = "smart_uploads/"
+            
+            st.write(f"**Uploading to:** `{dest_folder_path}`")
+            
+            # Progress tracking
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            stats_container = st.empty()
+            
+            # Initialize counters
+            uploaded_files = []
+            skipped_files = []
+            failed_files = []
+            total_files = 0
+            
+            # Count total files first
+            for root, dirs, files in os.walk(folder_path):
+                total_files += len(files)
+            
+            def update_progress(current, total, uploaded, skipped, failed):
+                if total > 0:
+                    progress = current / total
+                    progress_bar.progress(progress)
+                    status_text.text(f"Processing {current}/{total} files...")
+                    
+                    # Update stats
+                    with stats_container.container():
+                        col1, col2, col3, col4 = st.columns(4)
+                        with col1:
+                            st.metric("Uploaded", len(uploaded))
+                        with col2:
+                            st.metric("Skipped", len(skipped))
+                        with col3:
+                            st.metric("Failed", len(failed))
+                        with col4:
+                            st.metric("Progress", f"{current}/{total}")
+            
+            with st.spinner("Starting smart upload..."):
+                current_file = 0
+                
+                for root, dirs, files in os.walk(folder_path):
+                    for file in files:
+                        current_file += 1
+                        local_file_path = os.path.join(root, file)
+                        
+                        # Calculate relative path
+                        rel_path = os.path.relpath(local_file_path, folder_path)
+                        remote_file_path = f"{dest_folder_path.rstrip('/')}/{rel_path.replace(os.sep, '/')}"
+                        
+                        try:
+                            # Check if file already exists (duplicate detection)
+                            if avoid_duplicates:
+                                existing_blob = bucket.blob(remote_file_path)
+                                if existing_blob.exists():
+                                    skipped_files.append(remote_file_path)
+                                    if show_progress:
+                                        st.write(f"⏭️ Skipped (exists): {remote_file_path}")
+                                    update_progress(current_file, total_files, uploaded_files, skipped_files, failed_files)
+                                    continue
+                            
+                            # Upload file
+                            blob = bucket.blob(remote_file_path)
+                            with open(local_file_path, 'rb') as f:
+                                blob.upload_from_file(f)
+                            uploaded_files.append(remote_file_path)
+                            
+                            if show_progress:
+                                st.write(f"✅ Uploaded: {remote_file_path}")
+                            
+                        except Exception as e:
+                            failed_files.append((remote_file_path, str(e)))
+                            if show_progress:
+                                st.write(f"❌ Failed: {remote_file_path} - {str(e)}")
+                        
+                        # Update progress
+                        update_progress(current_file, total_files, uploaded_files, skipped_files, failed_files)
+            
+            # Final results
+            st.success("🎉 Smart Upload Completed!")
+            
+            # Results summary
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.success(f"✅ Successfully uploaded: {len(uploaded_files)} files")
+            with col2:
+                if skipped_files:
+                    st.info(f"⏭️ Skipped (duplicates): {len(skipped_files)} files")
+            with col3:
+                if failed_files:
+                    st.error(f"❌ Failed: {len(failed_files)} files")
+            
+            # Show detailed results
+            if show_progress:
+                with st.expander("📊 Detailed Results"):
+                    if uploaded_files:
+                        st.write("**Uploaded Files:**")
+                        for file in uploaded_files[:10]:
+                            st.write(f"✅ {file}")
+                        if len(uploaded_files) > 10:
+                            st.write(f"... and {len(uploaded_files) - 10} more")
+                    
+                    if skipped_files:
+                        st.write("**Skipped Files (Duplicates):**")
+                        for file in skipped_files[:10]:
+                            st.write(f"⏭️ {file}")
+                        if len(skipped_files) > 10:
+                            st.write(f"... and {len(skipped_files) - 10} more")
+                    
+                    if failed_files:
+                        st.write("**Failed Files:**")
+                        for file, error in failed_files[:5]:
+                            st.write(f"❌ {file}: {error}")
+                        if len(failed_files) > 5:
+                            st.write(f"... and {len(failed_files) - 5} more")
+            
+            st.rerun()
+    
+    elif upload_type == "Single File":
+        st.subheader("📄 Single File Upload")
+        
+        col1, col2 = st.columns([2, 1])
+        
+        with col1:
+            uploaded_file = st.file_uploader("Choose a file", type=None)
+            
+        with col2:
+            # Folder selection
+            st.write("**Destination Folder:**")
+            folder_option = st.radio("Folder:", ["Root Directory", "Select Existing Folder", "Create New Folder"])
+            
+            if folder_option == "Select Existing Folder":
+                if all_folders:
+                    selected_folder = st.selectbox("Choose folder:", all_folders)
+                    folder_path = selected_folder + "/" if selected_folder else ""
+                else:
+                    st.info("No folders available")
+                    folder_path = ""
+            elif folder_option == "Create New Folder":
+                new_folder = st.text_input("New folder name:", placeholder="folder/subfolder")
+                folder_path = new_folder + "/" if new_folder else ""
+            else:
+                folder_path = ""
+        
+        if uploaded_file:
+            # File name options
+            col1, col2 = st.columns(2)
+            with col1:
+                use_original_name = st.checkbox("Use original filename", value=True)
+            with col2:
+                if not use_original_name:
+                    custom_name = st.text_input("Custom filename:", value=uploaded_file.name)
+                else:
+                    custom_name = uploaded_file.name
+            
+            # Final path
+            final_path = folder_path + custom_name
+            
+            st.write(f"**Upload Path:** `{final_path}`")
+            
+            if st.button("📤 Upload File", type="primary"):
+                try:
+                    blob = bucket.blob(final_path)
+                    blob.upload_from_file(uploaded_file, rewind=True)
+                    st.success(f"✅ Successfully uploaded: {final_path}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"❌ Upload failed: {str(e)}")
+    
+    elif upload_type == "Large Folder Upload":
+        st.subheader("📁 Large Folder Upload (2-3 GB Support)")
+        st.info("💡 **For large folders (2-3 GB):** This method supports chunked uploads and progress tracking.")
+        
+        col1, col2 = st.columns([2, 1])
+        
+        with col1:
+            st.write("**Select Local Folder:**")
+            folder_path = st.text_input("Enter full path to local folder:", placeholder="/home/user/Documents/MyFolder")
+            
+            if folder_path and os.path.exists(folder_path):
+                folder_size = get_folder_size_mb(folder_path)
+                st.write(f"📊 **Folder Size:** {folder_size:.2f} MB")
+                
+                if folder_size > 200:  # More than 200MB
+                    st.warning("⚠️ Large folder detected. Upload may take time.")
+                
+                # Show folder contents preview
+                with st.expander("📋 Preview Folder Contents"):
+                    try:
+                        file_count = 0
+                        for root, dirs, files in os.walk(folder_path):
+                            for file in files[:20]:  # Show first 20 files
+                                st.write(f"• {file}")
+                                file_count += 1
+                        if file_count > 20:
+                            st.write(f"... and {file_count - 20} more files")
+                    except Exception as e:
+                        st.error(f"Error reading folder: {str(e)}")
+        
+        with col2:
+            st.write("**Destination in Cloud:**")
+            dest_option = st.radio("Destination:", ["Root Directory", "Select Existing Folder", "Create New Folder"], key="large_folder")
+            
+            if dest_option == "Select Existing Folder":
+                if all_folders:
+                    selected_folder = st.selectbox("Choose folder:", all_folders, key="large_select")
+                    dest_folder_path = selected_folder + "/" if selected_folder else ""
+                else:
+                    st.info("No folders available")
+                    dest_folder_path = ""
+            elif dest_option == "Create New Folder":
+                new_folder = st.text_input("New folder name:", placeholder="large_upload_folder", key="large_new")
+                dest_folder_path = new_folder + "/" if new_folder else ""
+            else:
+                dest_folder_path = ""
+        
+        # Upload button for large folder
+        if st.button("📤 Upload Large Folder", type="primary") and folder_path and os.path.exists(folder_path):
+            if not dest_folder_path:
+                dest_folder_path = "large_uploads/"
+            
+            st.write(f"**Uploading to:** `{dest_folder_path}`")
+            
+            # Progress tracking
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+            
+            def update_progress(uploaded, total):
+                if total > 0:
+                    progress = uploaded / total
+                    progress_bar.progress(progress)
+                    status_text.text(f"Uploaded {uploaded}/{total} files")
+            
+            with st.spinner("Uploading large folder..."):
+                uploaded_files, failed_files = upload_folder_recursive(
+                    bucket, folder_path, dest_folder_path, update_progress
+                )
+            
+            # Results
+            col1, col2 = st.columns(2)
+            with col1:
+                st.success(f"✅ Successfully uploaded: {len(uploaded_files)} files")
+            with col2:
+                if failed_files:
+                    st.error(f"❌ Failed: {len(failed_files)} files")
+            
+            if failed_files:
+                with st.expander("❌ Failed Files Details"):
+                    for file_path, error in failed_files:
+                        st.write(f"• {file_path}: {error}")
+            
+            st.rerun()
+    
+    elif upload_type == "Multiple Files":
+        st.subheader("📁 Multiple Files Upload")
+        
+        col1, col2 = st.columns([2, 1])
+        
+        with col1:
+            uploaded_files = st.file_uploader("Choose multiple files", accept_multiple_files=True, type=None)
+        
+        with col2:
+            # Folder selection
+            st.write("**Destination Folder:**")
+            folder_option = st.radio("Folder:", ["Root Directory", "Select Existing Folder", "Create New Folder"], key="multi_folder")
+            
+            if folder_option == "Select Existing Folder":
+                if all_folders:
+                    selected_folder = st.selectbox("Choose folder:", all_folders, key="multi_select")
+                    folder_path = selected_folder + "/" if selected_folder else ""
+                else:
+                    st.info("No folders available")
+                    folder_path = ""
+            elif folder_option == "Create New Folder":
+                new_folder = st.text_input("New folder name:", placeholder="folder/subfolder", key="multi_new")
+                folder_path = new_folder + "/" if new_folder else ""
+            else:
+                folder_path = ""
+        
+        if uploaded_files:
+            st.write(f"**Files to upload:** {len(uploaded_files)}")
+            for file in uploaded_files:
+                st.write(f"• {file.name}")
+            
+            st.write(f"**Upload to:** `{folder_path}`")
+            
+            if st.button("📤 Upload All Files", type="primary"):
+                success_count = 0
+                error_count = 0
+                
+                progress_bar = st.progress(0)
+                status_text = st.empty()
+                
+                for i, uploaded_file in enumerate(uploaded_files):
+                    try:
+                        final_path = folder_path + uploaded_file.name
+                        blob = bucket.blob(final_path)
+                        blob.upload_from_file(uploaded_file, rewind=True)
+                        success_count += 1
+                    except Exception as e:
+                        error_count += 1
+                        st.error(f"❌ Failed to upload {uploaded_file.name}: {str(e)}")
+                    
+                    # Update progress
+                    progress = (i + 1) / len(uploaded_files)
+                    progress_bar.progress(progress)
+                    status_text.text(f"Uploaded {i + 1}/{len(uploaded_files)} files")
+                
+                if success_count > 0:
+                    st.success(f"✅ Successfully uploaded {success_count} files")
+                if error_count > 0:
+                    st.error(f"❌ Failed to upload {error_count} files")
+                
+                st.rerun()
+    
+    elif upload_type == "Bulk Upload":
+        st.subheader("📦 Bulk Upload")
+        st.info("💡 **Tip:** Use this for uploading many files at once. Files will be uploaded to the root directory or a specified folder.")
+        
+        # Folder selection for bulk upload
+        col1, col2 = st.columns(2)
+        with col1:
+            folder_option = st.radio("Destination:", ["Root Directory", "Select Existing Folder", "Create New Folder"], key="bulk_folder")
+        
+        with col2:
+            if folder_option == "Select Existing Folder":
+                if all_folders:
+                    selected_folder = st.selectbox("Choose folder:", all_folders, key="bulk_select")
+                    folder_path = selected_folder + "/" if selected_folder else ""
+                else:
+                    st.info("No folders available")
+                    folder_path = ""
+            elif folder_option == "Create New Folder":
+                new_folder = st.text_input("New folder name:", placeholder="folder/subfolder", key="bulk_new")
+                folder_path = new_folder + "/" if new_folder else ""
+            else:
+                folder_path = ""
+        
+        # Bulk file uploader
+        uploaded_files = st.file_uploader("Choose files for bulk upload", accept_multiple_files=True, type=None, help="Select multiple files to upload at once")
+        
+        if uploaded_files:
+            st.write(f"**Ready to upload {len(uploaded_files)} files to:** `{folder_path}`")
+            
+            # Show file list
+            with st.expander("📋 File List"):
+                for file in uploaded_files:
+                    st.write(f"• {file.name} ({format_file_size(file.size)})")
+            
+            if st.button("🚀 Start Bulk Upload", type="primary"):
+                success_count = 0
+                error_count = 0
+                
+                progress_bar = st.progress(0)
+                status_text = st.empty()
+                
+                for i, uploaded_file in enumerate(uploaded_files):
+                    try:
+                        final_path = folder_path + uploaded_file.name
+                        blob = bucket.blob(final_path)
+                        blob.upload_from_file(uploaded_file, rewind=True)
+                        success_count += 1
+                    except Exception as e:
+                        error_count += 1
+                        st.error(f"❌ Failed to upload {uploaded_file.name}: {str(e)}")
+                    
+                    # Update progress
+                    progress = (i + 1) / len(uploaded_files)
+                    progress_bar.progress(progress)
+                    status_text.text(f"Uploaded {i + 1}/{len(uploaded_files)} files")
+                
+                # Final results
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.success(f"✅ Success: {success_count} files")
+                with col2:
+                    if error_count > 0:
+                        st.error(f"❌ Failed: {error_count} files")
+                
+                st.rerun()
 elif selected_menu == "📥 Bulk Download":
     st.header("📥 Bulk Download")
     
