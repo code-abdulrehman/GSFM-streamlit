@@ -482,7 +482,7 @@ if selected_menu == "ℹ️ Bucket Info & Analytics":
             names=list(type_counts.keys()),
             title="File Types Distribution"
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     
     with col2:
         st.write("**File Type Counts:**")
@@ -518,7 +518,7 @@ if selected_menu == "ℹ️ Bucket Info & Analytics":
                 labels={'x': 'Folder', 'y': 'File Count'}
             )
             fig.update_layout(xaxis_tickangle=45)
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
     
     with col2:
         st.write("**Folder Contents:**")
@@ -549,7 +549,7 @@ if selected_menu == "ℹ️ Bucket Info & Analytics":
     
     if recent_data:
         recent_df = pd.DataFrame(recent_data)
-        st.dataframe(recent_df, use_container_width=True)
+        st.dataframe(recent_df, width="stretch")
     
     # Storage trends
     st.subheader("📈 Storage Trends")
@@ -572,11 +572,11 @@ if selected_menu == "ℹ️ Bucket Info & Analytics":
             col1, col2 = st.columns(2)
             with col1:
                 fig = px.line(x=months, y=counts, title="Files Added Over Time")
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
             
             with col2:
                 fig = px.line(x=months, y=sizes, title="Storage Used Over Time (MB)")
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
 elif selected_menu == "📂 Folder Management":
     st.header("📂 Folder Management")
@@ -1011,7 +1011,7 @@ if selected_menu == "📊 Dashboard":
             # Show table with all columns
             st.dataframe(
                 df,
-                use_container_width=True,
+                width="stretch",
                 height=600,
                 column_config={
                     "📁 Name": st.column_config.TextColumn("File Name", width="large"),
