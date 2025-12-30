@@ -37,8 +37,8 @@ A powerful **web-based GUI application** for managing files in Google Cloud Stor
 ### **Option 1: Automated Setup**
 ```bash
 # 1. Download the project
-git clone <your-repo-url>
-cd file_downlad_and_upload
+git clone git@github.com:code-abdulrehman/GSFM-streamlit.git
+cd GSFM-streamlit
 
 # 2. Run the setup script
 chmod +x setup.sh
